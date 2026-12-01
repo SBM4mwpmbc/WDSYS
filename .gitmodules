@@ -1,3 +1,0 @@
-[submodule "system_wd/krnl/linux"]
-	path = system_wd/krnl/linux
-	url = https://github.com/raspberrypi/linux.git

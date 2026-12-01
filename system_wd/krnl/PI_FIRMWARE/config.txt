@@ -1,0 +1,14 @@
+# WDSYS RPI5 boot config
+
+[all]
+
+# arm64 krnl
+
+arm_64bit=1
+kernel=kernel2712.img
+
+# firmware dir/
+os_prefix=WDSYS/krnl/PI_FIRMWARE/
+
+# ext initramfs
+initramfs initramfs.img followkernel
