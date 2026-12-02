@@ -2,6 +2,11 @@
 #include <fstream>
 #include <string>
 #include <filesystem>
+#include <sstream>
+#include <cstdlib>
+#include <sys/utsname.h>
+#include <unistd.h>
+#include <vector>
 
 // defines for the STATUS CODES 🗣️🔥
 // why the hell is there an emoji? i didnt know that was possible to add
@@ -13,147 +18,209 @@
     CPY - Copy
     INSTL - Install
     ERR - Error */
-#define ERR 0
-#define INIT_DUR 1
-#define INIT_CPLT 2
-#define READ_DUR 3
-#define READ_CPLT 4
-#define VLDTE_DUR 5
-#define VLDTE_CPLT 6
-#define CPY_DUR 7
-#define CPY_CPLT 8
-#define INSTL_DUR 9
-#define INSTL_CPLT 10
-#define PRSE_DUR 11
-#define PRSE_CPLT 12
-#define EXIT_DUR 13
-#define EXIT_CPLT 14
 
 // when is N and Uzi gonna have babies already ahrfughghghhhhhhhhhhh ikm ,shittijng fdPAHHHHAHRHUGGHHH
 // i llvole N and Uzi fnaartt anedfur89finjHUHYUHHHHGHGHGHG8UGHGHHA ARGGHGHGHGHGH HEKP LHELP HELP IM GOING SINSABN EEEEEE
 
-int read_setup_config()
+namespace fs = std::filesystem;
+
+std::string target_ssd;
+std::vector<std::string> eligible_devices;
+
+constexpr unsigned long long MIN_SSD_SIZE_GB = 48;
+
+int disksetupwriteconfig()
 {
     std::cout << "[WDSYS SETUP] Reading SETUP.dat\n" << std::endl;
 
-    std::ifstream setup_file("SETUP.dat");
+    std::ofstream setup_file("SETUP.dat");
 
-    if (!setup_file.is_open())
+    if (setup_file.is_open())
     {
-        std::cout << "[WDSYS SETUP] Unable to open SETUP.dat\n" << std::endl;
-        return 0;
+      setup_file << "setup-complete";
+      setup_file.close();
+      printf("Wrote Setup completion marker to disk.\n");
     }
-
-    std::string line;
-
-    while (std::getline(setup_file, line))
+    else
     {
-        // temporary parsing for SETUP.dat
+      std::cerr << "Failed to write setup completion marker to disk! You may need to write it manually.\n" << std::endl;
     }
-
-    setup_file.close();
-
-    std::cout << "[WDSYS SETUP] Read config file.\n" << std::endl;
-
-    return 4;
-}
-
-int validate_setup_config()
-{
-    std::cout << "[WDSYS SETUP] Validating config\n" << std::endl;
-
-    std::ifstream setup_file("SETUP.dat");
-
-    if (!setup_file.is_open())
-    {
-        std::cout << "[WDSYS SETUP] Unable to open config file.\n" << std::endl;
-        return 1;
-    }
-
-    std::string line;
-    bool has_data = false;
-
-    while (std::getline(setup_file, line))
-    {
-        if (!line.empty())
-        {
-            has_data = true;
-            break;
-        }
-    }
-
-    setup_file.close();
-
-    if (!has_data)
-    {
-        std::cout << "[WDSYS SETUP] config is empty or invalid.\n" << std::endl;
-        return 0;
-    }
-
-    std::cout << "[WDSYS SETUP] CONFIG is valid.\n" << std::endl;
-
-    return 6;
 }
 
 int validate_system()
 {
     std::cout << "Validating the system...\n" << std::endl;
-    // validate the sys  here
-    std::cout << "System validated. Continuing setup...\n" << std::endl;
 
-    return 6;
+    //check arch
+    struct utsname sysinfo;
+
+    if (uname(&sysinfo) != 0 || std::string(sysinfo.machine) != "aarch64")
+    {
+      std::cerr << "[WDSYS SETUP] PANIC! CPU Architecture is NOT ARM64!!!\n";
+      return 1;
+    }
+    else
+    {
+      printf("Architecture is ARM64. Continuing..\n");
+    }
+
+    // root privlegies
+    if (geteuid() != 0)
+    {
+      std::cerr << "[WDSYS SETUP] No access to root! Cannot continue.\n";
+      return 1;
+    }
+    else
+    {
+      printf("Root access. Continuing..\n");
+    }
+
+    // required dir
+    if (!fs::Exists("/proc") || !fs::exists("/sys") || !fs::exists("/dev"))
+    {
+      std::cerr << "[WDSYS SETUP] System dir missing.\n";
+      return 1;
+    }
+    else
+    {
+      printf("System directories found! Continuing..\n");
+    }
+    
+    std::cout << "[WDSYS SETUP] System validated. Continuing setup...\n" << std::endl;
+    return 0;
 }
 
+std::string get_parent_disk(const std::string& device)
+{
+  fs::path device_path = fs::path("/dev") / device;
+
+  if (!fs::exists(device_path))
+  {
+    std::cerr << "[WDSYS SETUP] Device not found: " << device_path << '\n';
+    return "";
+  }
+
+  fs::path sys_path = fs::path("/sys/class/block") / device;
+
+  if (!fs::exists(sys_path))
+  {
+    std::cerr << "[WDSYS SETUP] Sysfs device not found: " << device << '\n';
+    return "";
+  }
+
+  // resolve sysfs symlink
+  std::error_code ec;
+  fs::path resolved = fs::canonical(sys_path, ec);
+
+  if (ec)
+  {
+    std::cerr << "[WDSYS SETUP] Failed to resolve device: " << device << '\n';
+    return "";
+  }
+
+  // a partition has a special file in sysfs dir.
+  if (fs::exists(resolved / "partition"))
+  {
+    resolved = resolved.parent_path();
+  }
+
+  std::string parent_disk = resolved.filename().string();
+
+  std::cout << "[WDSYS SETUP] Parent disk of " << device << ": /dev/" << parent_disk << '\n';
+
+  return parent_disk;
+}
+
+int detect_ssd()
+{
+  printf("Scanning storage devices..\n");
+
+  const fs::path device_path = "/sys/block";
+
+  if (!fs::exists(device_path))
+  {
+    std::cerr << "[WDSYS SETUP] /sys/block ACCESS DENIED\n";
+    return 1;
+  }
+
+  eligible_devices.clear();
+
+  bool found_device = false;
+
+  for (const auto& entry : fs::directory_iterator(device_path))
+  {
+    std::string device = entry.path().filename().string();
+
+    // RAM and loop ignoration
+    if (device.starts_with("loop") || device.starts_with("ram") || device.starts_with("zram"))
+    {
+      continue;
+    }
+
+    std::ifstream removable_file(entry.path() / "removable");
+
+    std::string removable;
+
+    if (!std::getline(removable_file, removable))
+    {
+      continue;
+    }
+
+    std::ifstream size_file(entry.path() / "size");
+
+    unsigned long long sectors = 0;
+    size_file >> sectors;
+
+    // 512-byte sectors reports
+    unsigned long long size_bytes = sectors * 512ULL;
+
+    std::cout << "[WDSYS SETUP] Device: /dev/" << device << '\n';
+    std::cout << "[WDSYS SETUP] Removable: " << removable << '\n';
+    std::cout << "[WDSYS SETUP] Capacity: " << size_bytes / (1024ULL * 1024ULL * 1024ULL) << " GiB\n";
+
+    found_device = true;
+
+    // filter candidates
+    if (removable == "1")
+    {
+      printf("[WDSYS SETUP] Rejected a removable device.\n");
+      continue;
+    }
+
+    if (size_gib < MIN_SSD_SIZE_GIB)
+    {
+      printf("[WDSYS SETUP] Rejected: insufficient storage space.\n");
+      continue;
+    }
+
+    // todo: reject installer USB parent disk, and reject running root fs parent disk.
+
+    eligible_devices.push_back("/dev/" + device);
+
+    printf("[WDSYS SETUP] Eligible installation candidate.\n");
+    
+  }
+
+  if (!found_device)
+  {
+    std::cerr << "[WDSYS SETUP] STORAGE DEV NOT DETECTED!\n";
+    return 2;
+  }
+
+  if (eligible_devices.empty())
+  {
+    std::cerr << "[WDSYS SETUP] NO ELIGIBLE INSTALLATION DRIVE! Please install an eligible one.\n";
+    return 3;
+  }
+
+  printf("[WDSYS SETUP] Storage scn cplt.\n");
+
+  return 0;
+}
+  
 int copy_files()
 {
-    std::cout << "[WDSYS SETUP] Copying WDSYS files from USB/CD to Hard Disk.. This may take a moment..\n" << std::endl;
 
-    // todo: copy CD/USB files to harddisk here
-
-    std::cout << "[WDSYS SETUP] Exploring files..\n" << std::endl;
-    std::filesystem::path source = "D:\\WDSYS";
-    std::filesystem::path destination = "C:\\WDSYS";
-
-    if (!std::filesystem::exists(source))
-    {
-        std::cout << "[WDSYS SETUP] No installation media found.\n" << std::endl;
-        return ERR;
-    }
-    std::cout << "[WDSYS SETUP] Extracting and expanding files..\n" << std::endl;
-    std::error_code ec;
-    std::cout << "[WDSYS SETUP] Copying files..\n" << std::endl;
-    std::filesystem::copy(source, destination, std::filesystem::copy_options::recursive, ec);
-
-    if (ec)
-    {
-        std::cout << "[WDSYS SETUP] Could not copy files.\n" << std::endl;
-        std::cout << "[WDSYS SETUP] Error: " << ec.message() << "\n" << std::endl;
-        return ERR;
-    }
-
-    std::cout << "[WDSYS SETUP] Copied! Finalizing..\n" << std::endl;
-    return CPY_CPLT;
-}
-
-int write_setup_mark(void)
-{
-    std::cout << "[WDSYS SETUP] Writing setup mark\n" << std::endl;
-    
-    std::ofstream setup_file("SETUP.dat", std::ios::app);
-
-    if (!setup_file.is_open())
-    {
-        std::cout << "[WDSYS SETUP] Unable to write setup mark\n" << std::endl;
-        return ERR;
-    }
-
-    setup_file << "\n[ \"wdsys-setup-mark\"\n" << "\tENTRYNAME=[WDSYS].[BOOTCONFIG]/[SETUPVLDTE]\n" << "\tVALUEDATA=\"SETUPCPLT\":mark-first-boot-validate:\n" << "\t:wdinithost-frstboot-chck: ]\n";
-    
-    setup_file.close();
-
-    std::cout << "[WDSYS SETUP] Setup completion mark written\n" << std::endl;
-
-    return INSTL_CPLT;
 }
 
 int finalize_setup(void)
