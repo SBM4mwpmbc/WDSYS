@@ -7,6 +7,15 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #include <vector>
+#include <algorithm>
+#include <ctime>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <sys/stat.h>
 
 // defines for the STATUS CODES 🗣️🔥
 // why the hell is there an emoji? i didnt know that was possible to add
@@ -131,9 +140,253 @@ std::string get_parent_disk(const std::string& device)
   return parent_disk;
 }
 
+int is_installer_device(const std::string& device, bool& is_installer)
+{
+  is_installer = false;
+
+  std::ifstream mountinfo("/proc/self/mountinfo");
+
+  if (!mountinfo.is_open())
+  {
+    std::cerr << "[WDSYS SETUP] Cannot open mountinfo!\n";
+    return 1;
+  }
+
+  std::vector<std::string> installer_disks;
+
+  std::string line;
+
+  while (std::getline(mountinfo, line))
+  {
+    std::istringstream stream(line);
+
+    std::string mount_id;
+    std::string parent_id;
+    std::string major_minor;
+    std::string root;
+    std::string mount_point;
+    std::string options;
+
+    stream >> mount_id >> parent_id >> major_minor >> root >> mount_point >> options
+
+    if (mount_point != "/" && mount_point != "/media/usb")
+    {
+      continue;
+    }
+
+    std::string separator;
+
+    while (stream >> separator)
+    {
+      if (separator == "-")
+      {
+	break;
+      }
+    }
+
+    if (separator != "-")
+    {
+      std::cerr << "[WDSYS SETUP] Invalid mountinfo entry!\n";
+      return 2;
+    }
+
+    std::string filesystem;
+    std::string mount_source;
+    std::string super_options;
+
+    if (!(stream >> filesystem >> mount_source >> super_options))
+    {
+      std::cerr << "[WDSYS SETUP] Invalid mount source.\n";
+      return 3;
+    }
+
+
+    // installer fs must be EXFAT.
+    if (filesystem != "exfat")
+    {
+      continue;
+    }
+
+    // resolve src paths (includes dev disk by- symlinks
+    std::error_code ec;
+
+    fs::path resolved_source = fs::canonical(mount_source, ec);
+
+    if (ec)
+    {
+      std::cerr << "[WDSYS SETUP] Cannot resolve mount source: " << mount_source << '\n';
+      return 4;
+    }
+
+    std::string root_device = resolved_source.filename().string();
+    std::string parent_disk = get_parent_disk(root_device);
+
+    if (parent_disk.empty())
+    {
+      std::cerr << "[WDSYS SETUP] Cannot identify installer parent disk\n";
+      return 5;
+    }
+
+    // avoid adding same disk 2x
+    if (std::find(installer_disks.begin(), installer_disks.end(), parent_disk) == installer_disks.end())
+    {
+      installer_disks.push_back(parent_disk);
+    }
+  }
+
+  if (installer_disks.empty())
+  {
+    std::cerr << "[WDSYS SETUP] Installer USB not detected\n";
+    return 6;
+  }
+
+  // installer disks multi are ambiguous
+  if (installer_disks.size() > 1)
+  {
+    std::cerr << "[WDSYS SETUP] Multiple installer disks detected\n";
+    return 7;
+  }
+
+  // resolve candidate dev
+  std::string candidate_disk = get_parent_disk(device);
+
+  if (candidate_disk.empty())
+  {
+    std::cerr << "[WDSYS SETUP] Cant identify the candidate disk\n";
+    return 8;
+  }
+
+  is_installer = (candidate_disk == installer_disks.front());
+
+  if (is_installer)
+  {
+    std::cout << "[WDSYS SETUP] Rejected installer disk: /dev/" << candidate_disk << '\n';
+  }
+
+  return 0;
+}
+
+int is_root_device(const std::string& device, bool& is_root)
+{
+  is_root = false;
+
+  std::ifstream mountinfo("/proc/self/mountinfo");
+
+  if (!mountinfo.is_open())
+  {
+    std::cerr << "[WDSYS SETUP] Cannot open mountinfo\n";
+    return 1;
+  }
+
+  std::string line;
+  bool root_mount_found = false;
+  std::string root_device;
+
+  while (std::getline(mountinfo, line))
+  {
+    std::istringstream stream(line);
+
+    std::string mount_id;
+    std::string parent_id;
+    std::string major_minor;
+    std::string root;
+    std::string mount_point;
+    std::string options;
+
+    stream >> mount_id >> parent_id >> major_minor >> root >> mount_point >> options;
+
+    if (mount_point != "/")
+    {
+      continue;
+    }
+
+    std::string separator;
+
+    while (stream >> separator)
+    {
+      if (separator == "-")
+      {
+	continue;
+      }
+    }
+
+    if (separator != "-")
+    {
+      std::cerr << "[WDSYS SETUP] Invalid root mount entry\n";
+      return 2;
+    }
+
+    std::string filesystem;
+    std::string mount_source;
+    std::string super_options;
+
+    if (!(stream >> filesystem >> mount_source >> super_options))
+    {
+      std::cerr << "[WDSYS SETUP] Invalid root mount source\n";
+      return 3;
+    }
+
+    // resolve UUIDS and dev disk by- symlinks again
+    std::error_code ec; // FUCK
+
+    fs::path resolved_source == fs::canonical(mount_source, ec);
+
+    if (ec)
+    {
+      std::cerr << "[WDSYS SETUP] Cannot resolve root fs source: " << mount_source << '\n';
+      return 4;
+    }
+
+    // ensure source is a dev under /dev
+    if (resolved_source.parent_path() != "/dev")
+    {
+      std::cerr << "[WDSYS SETUP] Unsupported root fs source: " << resolved_source << '\n';
+      return 5;
+    }
+
+    root_device = resolved_source.filename().string();
+    root_mount_found = true;
+
+    break;
+  }
+
+  if (!root_mount_found)
+  {
+    std::cerr << "[WDSYS SETUP] Root mount not found.\n";
+    return 6;
+  }
+
+  // resolve physical disk containing the root fs
+  std::string root_disk = get_parent_disk(root_device);
+
+  if (root_disk.empty())
+  {
+    std::cerr << "[WDSYS SETUP] Cannot identify root parent disk\n";
+    return 7;
+  }
+
+  // resolve candidate disk
+  std::string candidate_disk = get_parent_disk(device);
+
+  if (candidate_disk.empty())
+  {
+    std::cerr << "[WDSYS SETUP] Cannot identify candidate disk\n";
+    return 8;
+  }
+
+  is_root = (candidiate_disk == root_disk);
+
+  if (is_root)
+  {
+    std::cout << "[WDSYS SETUP] Rejected running root disk: /dev/" << candidate_disk << '\n';
+  }
+
+  return 0;
+}
+
 int detect_ssd()
 {
-  printf("Scanning storage devices..\n");
+  printf("[WDSYS SETUP] Scanning storage devices..\n");
 
   const fs::path device_path = "/sys/block";
 
@@ -151,54 +404,94 @@ int detect_ssd()
   {
     std::string device = entry.path().filename().string();
 
-    // RAM and loop ignoration
+    // ram, loop, and zram ignoration
     if (device.starts_with("loop") || device.starts_with("ram") || device.starts_with("zram"))
     {
       continue;
     }
 
+    found_device = true;
+
+    std::cout << "\n[WDSYS SETUP] Inspecting /dev/" << device << '\n';
+
+    // read removable statuses
     std::ifstream removable_file(entry.path() / "removable");
 
     std::string removable;
 
     if (!std::getline(removable_file, removable))
     {
+      std::cerr << "[WDSYS SETUP] Cannot read removable status\n";
       continue;
+
     }
 
+    // read dev capacity
     std::ifstream size_file(entry.path() / "size");
 
     unsigned long long sectors = 0;
-    size_file >> sectors;
 
-    // 512-byte sectors reports
+    if (!(size_file >> sectors))
+    {
+      std::cerr << "[WDSYS SETUP] Cannot read dev capacity\n";
+      continue;
+    }
+
+    // linux block dev size report is 512bt sectors
     unsigned long long size_bytes = sectors * 512ULL;
+    unsigned long long size_gib = size_bytes / (1024ULL * 1024ULL * 1024ULL);
 
-    std::cout << "[WDSYS SETUP] Device: /dev/" << device << '\n';
     std::cout << "[WDSYS SETUP] Removable: " << removable << '\n';
-    std::cout << "[WDSYS SETUP] Capacity: " << size_bytes / (1024ULL * 1024ULL * 1024ULL) << " GiB\n";
+    std::cout << "[WDSYS SETUP] Capacity: " << size_gib << " GiB\n";
 
-    found_device = true;
+    // SAFETY CHECK 1: Reject installer USB
 
-    // filter candidates
-    if (removable == "1")
+    bool installer_device = false;
+
+    if (is_installer_device(device, installer_device) != 0)
     {
-      printf("[WDSYS SETUP] Rejected a removable device.\n");
+      std::cerr << "[WDSYS SETUP] Installer device identity check failed.\n" << "[WDSYS SETUP] Aborting storage scan to prevent damage.\n";
+
+      eligible_devices.clear();
+      return 4;
+    }
+
+    if (installer_device)
+    {
+      printf("Rejected installer USB\n");
       continue;
     }
 
-    if (size_gib < MIN_SSD_SIZE_GIB)
+    // SAFETY CHECK 2: Rejecting running root fs
+    bool root_device = false;
+
+    if (is_root_device(device, root_device) != 0)
     {
-      printf("[WDSYS SETUP] Rejected: insufficient storage space.\n");
+      std::cerr << "[WDSYS SETUP] Root device identity check failed.\n" << "[WDSYS SETUP] Aborting storage scan to prevent damage.\n";
+      eligible_devices.clear();
+      return 5;
+    }
+
+    if (root_device)
+    {
+      printf("[WDSYS SETUP] Rejected running root disk\n");
       continue;
     }
 
-    // todo: reject installer USB parent disk, and reject running root fs parent disk.
+    // if drive is under 48gb, it rejects it
+    // SAFETY CHECK 3: minimum storage capacity
+
+    if (size_gib < MIN_SSD_SIZE_GB)
+    {
+      printf("[WDSYS SETUP] Rejected drive/s: insufficient storage capacity.\n");
+      continue;
+    }
+
+    // device passed all checks
 
     eligible_devices.push_back("/dev/" + device);
 
-    printf("[WDSYS SETUP] Eligible installation candidate.\n");
-    
+    printf("[WDSYS SETUP] Eligible installation candidate\n");
   }
 
   if (!found_device)
@@ -209,77 +502,173 @@ int detect_ssd()
 
   if (eligible_devices.empty())
   {
-    std::cerr << "[WDSYS SETUP] NO ELIGIBLE INSTALLATION DRIVE! Please install an eligible one.\n";
+    std::cerr << "[WDSYS SETUP] NO ELIGIBLE INSTALLATION DRIVE!!!\n";
     return 3;
   }
 
-  printf("[WDSYS SETUP] Storage scn cplt.\n");
+  printf("\n[WDSYS SETUP] Storage scan complete.\n");
+  std::cout << "[WDSYS SETUP] Eligible devices: " << eligible_devices.size() << '\n';
+  return 0;
+}
+
+int validate_target(const std::string& device)
+{
+  printf("\n[WDSYS SETUP] Validating target device\n");
+
+  // check if dev path is valid
+  if (device.empty())
+  {
+    std::cerr << "[WDSYS SETUP] error: empty target device\n";
+    return 1;
+  }
+
+  fs::path device_path(device);
+
+  if (device_path.parent_path() != "/dev" || !fs::exists(device_path))
+  {
+    std::cerr << "[WDSYS SETUP] error: invalid target device\n";
+    return 2;
+  }
+
+  // ensure device was eligible
+
+  if (std::find(eligible_devices.begin(), eligible_devices.end(), device) == eligible_devices.end())
+  {
+    std::cerr << "[WDSYS SETUP] error: dev not eligible\n";
+    return 3;
+  }
+
+  std::string device_name = device_path.filename().string();
+
+  // recheck installer-dev protection
+  bool installer_device = false;
+
+  if (is_installer_device(device_name, installer_device) != 0)'
+  {
+    std::cerr << "[WDSYS SETUP] error: verify installer-dev fail\n";
+    return 4;
+  }
+
+  if (installer_device)
+  {
+    std::cerr << "[WDSYS SETUP] error: installer-dev confi target\n";
+    return 5;
+  }
+
+  // recheck root-dev protection
+
+  bool root_device = false;
+
+  if (is_root_device(device_name, root_device) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: root-dev verify fail\n";
+    return 6;
+  }
+
+  if (root_device)
+  {
+    std::cerr << "[WDSYS SETUP] error: root-dev confi target\n";
+    return 7;
+  }
+
+  // verify min capacity
+  fs::path size_path = fs::path("/sys/block") / device_name / "size";
+
+  std::ifstream size_file(size_path);
+  unsigned long long sectors = 0;
+
+  if (!size_file || !(size_file >> sectors))
+  {
+    std::cerr << "[WDSYS SETUP] error: bad dev capacity read\n";
+    return 8;
+  }
+
+  unsigned long long size_bytes = sectors * 512ULL;
+  unsigned long long size_gib = size_bytes / (1024ULL * 1024ULL * 1024ULL);
+
+  if (size_gib < MIN_SSD_SIZE_GB)
+  {
+    std::cerr << "[WDSYS SETUP] error: min capacity not met confi target\n";
+    return 9;
+  }
+
+  // validation complete
+  printf("\n");
+  printf("[WDSYS SETUP] Target validation complete.\n");
+  std::cout << "[WDSYS SETUP] Target: " << device << '\n';
+  std::cout << "[WDSYS SETUP] Capacity: " << size_gib << " GiB\n";
 
   return 0;
 }
-  
-int copy_files()
-{
 
+int CONFI_BEFOR()
+{
+    std::cout << "\n";
+    std::cout << "============================================\n";
+    std::cout << "                !! WARNING !!\n";
+    std::cout << "============================================\n";
+    std::cout << "This is a dangerous procedure.\n";
+    std::cout << "Continuing will completely erase the target drive.\n";
+    std::cout << "If you DO NOT want to proceed, shut down your Pi now.\n";
+    std::cout << "Installation will begin in 30 seconds.\n";
+    std::cout << "============================================\n";
+
+    std::time_t start_time = std::time(nullptr);
+
+    while (true)
+    {
+      std::time_t current_time = std::time(nullptr);
+      double elapsed = std::difftime(current_time, start_time);
+
+      if (elapsed >= 30)
+      {
+	break;
+      }
+
+      int remaining = 30 - static_cast<int>(elapsed);
+
+      std::cout << "\r[WDSYS SETUP] Starting in " << remaining << " seconds. " << std::flush;
+
+      sleep(1);
+    }
+
+    std::cout << "\n[WDSYS SETUP] Confirmed.\n";
+
+    return 0;
 }
 
-int finalize_setup(void)
+std::string get_partition_path(const std::string& device, int partition)
 {
-    if (copy_files() == CPY_CPLT)
-    {
-        validate_system();
-        read_setup_config();
-        validate_setup_config();
-        write_setup_mark();
-        std::cout << "Verified integrity of hard disk. Exiting finalization function..\n" << std::endl;
-        return INSTL_CPLT;
-    }
-    else
-    {
-        std::cout << "An unknown error has been encountered.\n" << std::endl;
-        return ERR;
-    }
+  if (partition < 1)
+  {
+    return "";
+  }
+
+  std::string name = fs::path(device).filename().string();
+
+  if (name.find("nvme") == 0 || name.find("mmcblk") == 0)
+  {
+    return device + "p" + std::to_string(partition);
+  }
+
+  return device + std::to_string(partition);
 }
 
-int main(void)
+bool is_mounted(const std::string& device)
 {
-    std::cout << "[WDSYS SETUP] Preparing setup..\n" << std::endl;
-    std::cout << "[WDSYS SETUP] Starting setup...\n" << std::endl;
-    // Initialize the setup
-    int status = validate_system();
+  std::ifstream mounts("/proc/self/mounts");
+  std::string source, target, filesystem, options;
+  int dump, pass;
 
-    if (status == ERR)
+  while (mounts >> source >> target >> filesystem >> options >> dump >> pass)
+  {
+    if (source == device)
     {
-        std::cout << "[WDSYS SETUP] Sys validate failed. Unable to continue\n" << std::endl;
-        return ERR;
+      return true;
     }
-    
-    status = read_setup_config();
+  }
 
-    if (status == ERR)
-    {
-        std::cout << "[WDSYS SETUP] config could not be loaded.\n" << std::endl;
-        return ERR;
-    }
-
-    status = validate_setup_config();
-
-    if (status == ERR)
-    {
-        // STOP FUCKING COPYING IT TO E2BIG ARHGHGGHGHHHGGHGHG PLEEAASSEEE
-        std::cout << "[WDSYS SETUP] config validation failed\n" << std::endl;
-        return ERR;
-    }
-
-    status = finalize_setup();
-
-    if (status == ERR)
-    {
-        std::cout << "Couldnt finialize setup." << std::endl;
-    }
-    else
-    {
-        std::cout << "[WDSYS SETUP] Finished setup and installation. Please restart your drone.\n" << std::endl;
-        return 2;
-    }
+  return false;
 }
+
+// u o
