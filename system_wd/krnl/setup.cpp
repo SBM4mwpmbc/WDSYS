@@ -640,7 +640,7 @@ int CONFI_BEFOR()
     }
 
     std::cout << "\n[WDSYS SETUP] Confirmed.\n";
-    std::cout << "[WDSYS SETUP] You may now leave. We will take care of this.\n";
+    std::cout << "[WDSYS SETUP] You may now leave. We will take care of this. Do not turn off your Pi.\n";
 
     return 0;
 }
@@ -994,3 +994,188 @@ bool FORMAT_FILESYSTEMS()
 
   return true;
 }
+
+bool IMPORT_BOOT_PARTITIONFILES()
+{
+  printf("\n[WDSYS SETUP] Importing boot files..\n");
+
+  const std::string source = "/boot/";
+  const std::string destination = "/mnt/wdsys_boot/";
+
+  // validate src dir
+  if (!fs::exists(source) || !fs::is_directory(source))
+  {
+    std::cerr << "[WDSYS SETUP] error: boot src dir missing\n";
+    return false;
+  }
+
+  // validate destination dir
+  if (!fs::exists(destination) || !fs::is_directory(destination))
+  {
+    std::cerr << "[WDSYS SETUP] error: boot dest no-exist\n";
+    return false;
+  }
+
+  // ensure desti is mounted
+  if (!is_mounted("/mnt/wdsys_boot"))
+  {
+    std::cerr << "[WDSYS SETUP] error: boot-partition no-mount\n";
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] SOURCE: " << source << '\n';
+  std::cout << "[WDSYS SETUP] DESTINATION: " << destination << '\n';
+
+  // copy boot files
+  if (!run_program({"cp", "-a", source + ".", destination}))
+  {
+    std::cerr << "[WDSYS SETUP] error: bootfile import fail\n";
+    return false;
+  }
+
+  // verify important boot files
+  const std::vector<std::string> required_files =
+  {
+    "config.txt".
+    "cmdline.txt",
+    "kernel_2712.img",
+    "initramfs.img"
+  };
+
+  for (const auto& file : required_files)
+  {
+    if (!fs::exists(fs::path(destination) / file))
+    {
+      std::cerr << "[WDSYS SETUP] error: bootfile missing: " << file << '\n';
+      return false;
+    }
+  }
+
+  printf("[WDSYS SETUP] Boot files imported successfully.");
+  return true;
+}
+
+bool ROOTFS_EXTR()
+{
+  printf("\n[WDSYS SETUP] Extracting rootfs. fs:ext4\n");
+
+  const std::string source = "/rootfs.tar";
+  const std::string destination = "/mnt/wdsys_root";
+
+  //validate archive
+
+  if (!fs::exists(source) || !fs::is_regular_file(source))
+  {
+    std::cerr << "[WDSYS SETUP] error: rootfs archiv missing\n";
+    return false;
+  }
+
+  if (access(source.c_str(), R_OK) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: rootfs archiv unreadab\n";
+    return false;
+  }
+
+  // validate destination
+  if (!fs::exists(destination) || !fs::is_directory(destination))
+  {
+    std::cerr << "[WDSYS SETUP] error: rootfs desti unavail\n";
+    return false;
+  }
+
+  if (!is_mounted(destination))
+  {
+    std::cerr << "[WDSYS SETUP] error: root-partition nomount\n";
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] SOURCE: " << source << '\n';
+  std::cout << "[WDSYS SETUP] DESTINATION: " << destination << '\n';
+
+
+  // extract
+  if (!run_program({"tar", "--extract", "--file=" + source, "--directory=" + destination}))
+  {
+    std::cerr << "[WDSYS SETUP] error: rootfs extr fail\n";
+    return false;
+  }
+
+  // basic extr verification
+  if (!fs::exists(fs::path(destination) / "etc"))
+  {
+    std::cerr << "[WDSYS SETUP] error: rootfs verify fail\n";
+    return false;
+  }
+
+  printf("[WDSYS SETUP] rootfs extracted\n");
+
+  return true;
+}
+
+bool WDSYSROOT_IMPORT()
+{
+  printf("\n[WDSYS SETUP] Importing WDSYS..\n");
+
+  const std::string source = "/WDSYS";
+  const std::string destination = "/mnt/wdsys_root/WDSYS";
+  const std::string root_mount = "/mnt/wdsys_root";
+
+  // validate source
+  if (!fs::exists(source) || !fs::is_directory(source))
+  {
+    std::cerr << "[WDSYS SETUP] error: WDSYS src dir missing\n";
+    return false;
+  }
+
+  // validate root desti
+  if (!fs::exists(root_mount) || !fs::is_directory(root_mount))
+  {
+    std::cerr << "[WDSYS SETUP] error: root desti unavail\n";
+    return false;
+  }
+
+  if (!is_mounted(root_mount))
+  {
+    std::cerr << "[WDSYS SETUP] error: root-partition nomount\n";
+    return false;
+  }
+
+  // prevent accidental overwrite
+  // its time to go into overdrive, bitch!
+  if (fs::exists(destination))
+  {
+    std::cerr << "[WDSYS SETUP] error: WDSYS desti alrexist\n";
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] SOURCE: " << source << '\n';
+  std::cout << "[WDSYS SETUP] DESTINATION: " << destination << '\n';
+
+  // import WDSYS
+  if (!run_program({"cp", "-a", source, root_mount}))
+  {
+    std::cerr << "[WDSYS SETUP] error: WDSYS import fail\n";
+    return false;
+  }
+
+  // verify important dir
+  const std::vector<std::string> required_directories =
+  {
+    "system_wd",
+    "metadata",
+    "api_sys"
+  };
+
+  for (const auto& directory : required_directories)
+  {
+    if (!fs::exists(fs::path(destination) / directory) || !fs::is_directory(fs::path(destination) / directory))
+    {
+      std::cerr << "[WDSYS SETUP] error: missing WDSYS dir: " << directory << '\n';
+      return false;
+    }
+  }
+
+  printf("[WDSYS SETUP] WDSYS imported.\n");
+  return true;
+}
+	 
