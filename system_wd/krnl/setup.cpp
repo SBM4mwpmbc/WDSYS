@@ -16,6 +16,11 @@
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <sys/stat.h>
+#include <limits>
+#include <sys/types.h>
+#include <cstdint>
+#include <sys/wait.h>
+#include <signal.h>
 
 // defines for the STATUS CODES 🗣️🔥
 // why the hell is there an emoji? i didnt know that was possible to add
@@ -54,6 +59,8 @@ int disksetupwriteconfig()
     {
       std::cerr << "Failed to write setup completion marker to disk! You may need to write it manually.\n" << std::endl;
     }
+
+    return 0;
 }
 
 int validate_system()
@@ -85,7 +92,7 @@ int validate_system()
     }
 
     // required dir
-    if (!fs::Exists("/proc") || !fs::exists("/sys") || !fs::exists("/dev"))
+    if (!fs::exists("/proc") || !fs::exists("/sys") || !fs::exists("/dev"))
     {
       std::cerr << "[WDSYS SETUP] System dir missing.\n";
       return 1;
@@ -167,7 +174,7 @@ int is_installer_device(const std::string& device, bool& is_installer)
     std::string mount_point;
     std::string options;
 
-    stream >> mount_id >> parent_id >> major_minor >> root >> mount_point >> options
+    stream >> mount_id >> parent_id >> major_minor >> root >> mount_point >> options;
 
     if (mount_point != "/" && mount_point != "/media/usb")
     {
@@ -306,7 +313,7 @@ int is_root_device(const std::string& device, bool& is_root)
     {
       if (separator == "-")
       {
-	continue;
+	break;
       }
     }
 
@@ -329,7 +336,7 @@ int is_root_device(const std::string& device, bool& is_root)
     // resolve UUIDS and dev disk by- symlinks again
     std::error_code ec; // FUCK
 
-    fs::path resolved_source == fs::canonical(mount_source, ec);
+    fs::path resolved_source = fs::canonical(mount_source, ec);
 
     if (ec)
     {
@@ -374,7 +381,7 @@ int is_root_device(const std::string& device, bool& is_root)
     return 8;
   }
 
-  is_root = (candidiate_disk == root_disk);
+  is_root = (candidate_disk == root_disk);
 
   if (is_root)
   {
@@ -543,7 +550,7 @@ int validate_target(const std::string& device)
   // recheck installer-dev protection
   bool installer_device = false;
 
-  if (is_installer_device(device_name, installer_device) != 0)'
+  if (is_installer_device(device_name, installer_device) != 0)
   {
     std::cerr << "[WDSYS SETUP] error: verify installer-dev fail\n";
     return 4;
@@ -633,6 +640,7 @@ int CONFI_BEFOR()
     }
 
     std::cout << "\n[WDSYS SETUP] Confirmed.\n";
+    std::cout << "[WDSYS SETUP] You may now leave. We will take care of this.\n";
 
     return 0;
 }
@@ -672,3 +680,317 @@ bool is_mounted(const std::string& device)
 }
 
 // u o
+
+bool WipeDrivePOSIX(const char* devicePath)
+{
+  std::cout << "\n[WDSYS SETUP] Preparing drive wiping..\n";
+
+  // check the supplied paths bastard!
+  if (devicePath == nullptr || target_ssd.empty())
+  {
+    std::cerr << "[WDSYS SETUP] error: bad dev-target\n";
+    return false;
+  }
+
+  // make sure requested devices matches selection
+  if (target_ssd != devicePath)
+  {
+    std::cerr << "[WDSYS SETUP] secure error: dev-target mismatch\n";
+    return false;
+  }
+
+  // revalidate selected target
+  if (validate_target(target_ssd) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: target validation fail\n";
+    return false;
+  }
+
+  // open target device
+  int fd = open(devicePath, O_RDWR | O_CLOEXEC);
+
+  if (fd < 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: dev-target openfail: " << strerror(errno) << '\n';
+    return false;
+  }
+
+  // verify block device
+  struct stat device_info {};
+
+  if (fstat(fd, &device_info) != 0 || !S_ISBLK(device_info.st_mode))
+  {
+    std::cerr << "[WDSYS SETUP] error: dev-target not block device\n";
+    close(fd);
+    return false;
+  }
+
+  // retrieve device capacity
+  unsigned long long capacity = 0;
+
+  if (ioctl(fd, BLKGETSIZE64, &capacity) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: dev-capac retrieval fail: " << strerror(errno) << '\n';
+    close(fd);
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] TARGET: " << devicePath << '\n' << "[WDSYS SETUP] CAPACITY: " << capacity << " bytes\n";
+
+  // wipe drive
+  uint64_t range[2] = { 0, capacity };
+
+  if (ioctl(fd, BLKSECDISCARD, range) < 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: BLKSECDISCARD ioctl fail: " << strerror(errno) << '\n';
+    close(fd);
+    return false;
+  }
+  else
+  {
+    printf("[WDSYS SETUP] Drive Wiping  complete. Preparing to create partition tables..\n");
+  }
+
+  // close target device
+  if (close(fd) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: dev-target fdclose fail: " << strerror(errno) << '\n';
+    return false;
+  }
+
+  printf("[WDSYS SETUP] Drive preparation completed!!\n");
+  printf("[WDSYS SETUP] Proceeding to partition the drive..\n");
+}
+
+bool CREATE_PARTITIONS()
+{
+  // validate selected target
+  if (target_ssd.empty() || validate_target(target_ssd) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: bad partition-target\n";
+    return false;
+  }
+
+  // ensure target aint mounted lmao fuck
+  if (is_mounted(target_ssd))
+  {
+    std::cerr << "[WDSYS SETUP] error: dev-target mounted\n";
+    return false;
+  }
+
+  // partition layout
+  const std::string partition script =
+    "label: gpt\n"
+    "unit: MiB\n"
+    "\n"
+    "start=1, size=512, type=c\n"
+    "type=linux\n";
+
+  std::cout << "[WDSYS SETUP] TARGET: " << target_ssd << '\n';
+  std::cout << "[WDSYS SETUP] LAYOUT: GPT / 512 MiB BOOT / ROOT remainder\n";
+
+  // exc sfdisk
+  int pipefd[2];
+
+  if (pipe(pipefd) == -1)
+  {
+    std::cerr << "[WDSYS SETUP] error: partition pipe cret fail: " << strerror(errno) << '\n';
+    return false;
+  }
+
+  pid_t pid = fork();
+
+  if (pid < 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: partition prcss cret fail: " << strerror(errno) << '\n';
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return false;
+  }
+
+  if (pid == 0)
+  {
+    // child prcss
+    close(pipefd[1]);
+
+    if (dup2(pipefd[0], STDIN_FILENO) == -1)
+    {
+      _exit(126);
+    }
+
+    close(pipefd[0]);
+
+    execlp("sfdisk", "sfdisk", "--wipe", "always", target_ssd.c_str(), static_cast<char*>(nullptr));
+
+    _exit(127);
+  }
+
+  // prnt prcss
+  close(pipefd[0]);
+
+  const std::string partition_script =
+    "label: gpt\n"
+    "unit: sectors\n"
+    "start=2048, size=1048576, type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b, name=\"WDSYS_BOOT\"\n"
+    "type=linux, name=\"WDSYS_ROOT\"\n";
+
+  size_t written = 0;
+
+  while (written < partition_script.size())
+  {
+    ssize_t result = write(pipefd[1], partition_script.data() + written, partition_script.size() - written);
+
+    if (result < 0)
+    {
+      if (errno == EINTR)
+      {
+	continue;
+      }
+
+      std::cerr << "[WDSYS SETUP] error: partition script write fail: " << strerror(errno) << '\n';
+      break;
+    }
+
+    written += static_cast<size_t(result);
+  }
+
+  close(pipefd[1]);
+
+  int status = 0;
+
+  while (waitpid(pid, &status, 0) < 0)
+  {
+    if (errno == EINTR)
+    {
+      continue;
+    }
+
+    std::cerr << "[WDSYS SETUP] error: sfdisk wait fail: " << strerror(errno) << '\n';
+    return false;
+  }
+
+  if (written != partition_script.size() || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: partition cret fail\n";
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] GPT partition table created! Formatting fs..\n";
+
+  return true;
+}
+
+bool run_program(const std::vector<std::string>& args)
+{
+  if (args.empty())
+  {
+    return false;
+  }
+
+  pid_t pid = fork();
+
+  if (pid < 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: prcss cret fail: " << strerror(errno) << '\n';
+    return false;
+  }
+
+  if (pid == 0)
+  {
+    std::vector<char*> argv;
+
+    for (const auto& arg : args)
+    {
+      argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+
+    argv.push_back(nullptr);
+    execvp(argv[0], argv.data());
+
+    std::cerr << "[WDSYS SETUP] error: exec fail: " << strerror(errno) << '\n';
+
+    _exit(127);
+  }
+
+  int status = 0;
+
+  while (waitpid(pid, &status, 0) < 0)
+  {
+    if (errno == EINTR)
+    {
+      continue;
+    }
+
+    std::cerr << "[WDSYS SETUP] error: prcss wait fail: " << strerror(errno) << '\n';
+    return false;
+  }
+
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool FORMAT_FILESYSTEMS()
+{
+  // validate selected target
+  if (target_ssd.empty() || validate_target(target_ssd) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: bad format-target\n";
+    return false;
+  }
+
+  // resolve partition paths
+  const std::string boot_partition = get_partition_path(target_ssd, 1);
+  const std::string root_partition = get_partition_path(target_ssd, 2);
+
+  std::cout << "[WDSYS SETUP] BOOT: " << boot_partition << '\n';
+  std::cout << "[WDSYS SETUP] ROOT: " << root_partition << '\n';
+
+  // verify partition devices actually exists instead of fucking around
+  struct stat boot_info {};
+  struct stat root_info {};
+
+  if (stat(boot_partition.c_str(), &boot_info) != 0 || stat(root_partition.c_str(), &root_info) != 0 || !S_ISBLK(boot_info.st_mode) || !S_ISBLK(root_info.st_mode))
+  {
+    std::cerr << "[WDSYS SETUP] error: bad dev-partition\n";
+    return false;
+  }
+
+  // verify both partitions belong to the selected device
+  const std::string target_name = fs::path(target_ssd).filename().string();
+
+  if (get_parent_disk(fs::path(boot_partition).filename().string()) != target_name || get_parent_disk(fs::path(root_partition).filename().string()) != target_name)
+  {
+    std::cerr << "[WDSYS SETUP] error: partition-prnt mismatch\n";
+    return false;
+  }
+
+  // ensure partitions are not mounted
+  if (is_mounted(boot_partition) || is_mounted(root_partition))
+  {
+    std::cerr << "[WDSYS SETUP] error: partition-target mounted\n";
+    return false;
+  }
+
+  // format boot partition
+  printf("[WDSYS SETUP] Formatting WDSYS_BOOT. fs: FAT32\n");
+
+  if (!run_program({"mkfs.fat", "-F", "32", "-n", "WDSYS_BOOT", boot_partition}))
+  {
+    std::cerr << "[WDSYS SETUP] error: WDSYS_BOOT format fail\n";
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] WDSYS_BOOT formatted\n";
+
+  // format root partition
+  printf("[WDSYS SETUP] Formatting WDSYS_ROOT. fs: ext4\n");
+
+  if (!run_program({"mkfs.ext4", "-F", "-L", "WDSYS_ROOT", root_partition}))
+  {
+    std::cerr << "[WDSYS SETUP] error: WDSYS_ROOT format fail\n";
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] WDSYS_ROOT formatted.\n" << "[WDSYS SETUP] fs formatting complete!\n";
+
+  return true;
+}
