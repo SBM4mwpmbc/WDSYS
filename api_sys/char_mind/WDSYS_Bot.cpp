@@ -328,24 +328,26 @@ json load_system_prompt(const std::string& file_path = "personality.json")
 
 json parse_line(PRSE_RESPN)
 {
-	json dialogue;
-	bool instext = false;
+  json dialogue;
+  bool instext = false;
 
-	for (int c : response)
+  for (int c : response)
+  {
+    if (c == '*')
     {
-		if (c == '*')
-        {
-			instext = !instext;
-			continue;
-		}
+      instext = !instext;
+      continue;
+    }
 
-		if (!instext)
-        {
-			dialogue += c;
-		}
-	}
-	return dialogue;
+    if (!instext)
+    {
+      dialogue += c;
+    }
+  }
+  return dialogue;
 }
+
+std::vector<std::string> ExtractActions(const std::string& response);
 
 std::string get_chat_response(const char* user_input, const std::string& file_path = "personality.json")
 {

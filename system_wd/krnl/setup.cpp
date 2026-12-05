@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <sys/wait.h>
 #include <signal.h>
+#include <cctype>
 
 // defines for the STATUS CODES 🗣️🔥
 // why the hell is there an emoji? i didnt know that was possible to add
@@ -760,6 +761,8 @@ bool WipeDrivePOSIX(const char* devicePath)
 
   printf("[WDSYS SETUP] Drive preparation completed!!\n");
   printf("[WDSYS SETUP] Proceeding to partition the drive..\n");
+
+  return true;
 }
 
 bool CREATE_PARTITIONS()
@@ -779,7 +782,7 @@ bool CREATE_PARTITIONS()
   }
 
   // partition layout
-  const std::string partition script =
+  const std::string partition_script =
     "label: gpt\n"
     "unit: MiB\n"
     "\n"
@@ -1036,7 +1039,7 @@ bool IMPORT_BOOT_PARTITIONFILES()
   // verify important boot files
   const std::vector<std::string> required_files =
   {
-    "config.txt".
+    "config.txt",
     "cmdline.txt",
     "kernel_2712.img",
     "initramfs.img"
@@ -1178,4 +1181,480 @@ bool WDSYSROOT_IMPORT()
   printf("[WDSYS SETUP] WDSYS imported.\n");
   return true;
 }
-	 
+
+bool get_partition_uuid(const std::string& device, std::string& uuid)
+{
+  int pipefd[2];
+
+  if (pipe(pipefd) != 0)
+  {
+    return false;
+  }
+
+  pid_t pid = fork();
+
+  if (pid < 0)
+  {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return false;
+  }
+
+  if (pid == 0)
+  {
+    close(pipefd[0]);
+
+    if (dup2(pipefd[1], STDOUT_FILENO) < 0)
+    {
+      _exit(127);
+    }
+
+    close(pipefd[1]);
+
+    char* args[] = {
+      const_cast<char*>("blkid"),
+      const_cast<char*>("-s"),
+      const_cast<char*>("UUID"),
+      const_cast<char*>("-o"),
+      const_cast<char*>("value"),
+      const_cast<char*>(device.c_str()),
+      nullptr
+    };
+
+    execvp("blkid", args);
+    _exit(127);
+  }
+
+  close(pipefd[1]);
+
+  uuid.clear();
+  char buffer[128];
+  ssize_t bytes_read;
+
+  while ((bytes_read = read(pipefd[0], buffer, sizeof(buffer))) > 0)
+  {
+    uuid.append(buffer, bytes_read);
+  }
+
+  bool read_ok = bytes_read == 0;
+  close(pipefd[0]);
+
+  int status = 0;
+  pid_t result;
+
+  do
+  {
+    result = waitpid(pid, &status, 0);
+  }
+  while (result < 0 && errno == EINTR);
+
+  if (!read_ok || result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+  {
+    return false;
+  }
+
+  // remove trailing newlines
+  while (!uuid.empty() && std::isspace(static_cast<unsigned char>(uuid.back())))
+  {
+    uuid.pop_back();
+  }
+
+  return !uuid.empty();
+}
+
+bool GENERATE_FSTAB()
+{
+  printf("\n[WDSYS SETUP] /etc/fstab cret\n");
+
+  const std::string root_mount = "/mnt/wdsys_root";
+  const std::string boot_mount = "/mnt/wdsys_boot";
+
+  if (target_ssd.empty() || validate_target(target_ssd) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: bad installation-target\n";
+    return false;
+  }
+
+  const std::string root_partition = get_partition_path(target_ssd, 2);
+  const std::string boot_partition = get_partition_path(target_ssd, 1);
+
+  // verify that correct partitions are mnted at their desti
+  if (!run_program({"findmnt", "--noheadings", "--source", root_partition, "--target", root_mount}))
+  {
+    std::cerr << "[WDSYS SETUP] error: root-partition mnt mismatch\n";
+    return false;
+  }
+
+  if (!run_program({"findmnt", "--noheadings", "--source", boot_partition, "--target", boot_mount}))
+  {
+    std::cerr << "[WDSYS SETUP] error: boot-partition mnt mismatch\n";
+    return false;
+  }
+
+  // retrieve fs uuids
+  std::string root_uuid;
+  std::string boot_uuid;
+
+  if (!get_partition_uuid(root_partition, root_uuid))
+  {
+    std::cerr << "[WDSYS SETUP] error: retrieval of root uuid fail\n";
+    return false;
+  }
+
+  if (!get_partition_uuid(boot_partition, boot_uuid))
+  {
+    std::cerr << "[WDSYS SETUP] error: retrieval of boot uuid fail\n";
+    return false;
+  }
+
+  // validate uuid char
+  auto valid_uuid = [](const std::string& uuid)
+  {
+    return !uuid.empty() && std::all_of(uuid.begin(), uuid.end(), [](unsigned char c)
+    {
+      return std::isxdigit(c) || c == '-';
+    });
+  };
+
+  if (!valid_uuid(root_uuid) || !valid_uuid(boot_uuid))
+  {
+    std::cerr << "[WDSYS SETUP] error: bad fs uuid\n";
+    return false;
+  }
+
+  // verify /etc exists
+  const fs::path etc_directory = fs::path(root_mount) / "etc";
+
+  if (!fs::exists(etc_directory) || !fs::is_directory(etc_directory))
+  {
+    std::cerr << "[WDSYS SETUP] error: /etc dir missing\n";
+    return false;
+  }
+
+  // generate fstab
+  const fs::path fstab_path = etc_directory / "fstab";
+  const fs::path temp_path = etc_directory / "fstab.wdsys-tmp";
+
+  std::ofstream fstab(temp_path);
+
+  if (!fstab)
+  {
+    std::cerr << "[WDSYS SETUP] error: fstab cret fail\n";
+    return false;
+  }
+
+  fstab << "# WDSYS fs table\n";
+  fstab << "# gen by WDSYS setup\n\n";
+  fstab << "UUID=" << root_uuid << " / ext4 defaults,noatime 0 1\n";
+  fstab << "UUID=" << boot_uuid << " /boot vfat defaults 0 2\n";
+
+  fstab.close();
+
+  if (!fstab)
+  {
+    std::cerr << "[WDSYS SETUP] error: fstab write fail\n";
+    fs::remove(temp_path);
+    return false;
+  }
+
+  // replace old fstab
+
+  std::error_code ec;
+  fs::rename(temp_path, fstab_path, ec);
+
+  if (ec)
+  {
+    std::cerr << "[WDSYS SETUP] error: install fstab fail: " << ec.message() << '\n';
+    fs::remove(temp_path);
+    return false;
+  }
+
+  std::cout << "[WDSYS SETUP] ROOT UUID: " << root_uuid << '\n';
+  std::cout << "[WDSYS SETUP] BOOT UUID: " << boot_uuid << '\n';
+  printf("[WDSYS SETUP] /etc/fstab generated\n");
+
+  return true;
+}
+
+bool finalize_setup()
+{
+  printf("[WDSYS SETUP] Hi. We're getting things ready. This may take a moment. Don't turn off your Pi.");
+
+  const std::string root_mount = "/mnt/wdsys_root";
+  const std::string boot_mount = "/mnt/wdsys_boot";
+
+  // validate installation target
+  if (target_ssd.empty() || validate_target(target_ssd) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] error: bad install-target\n";
+    return false;
+  }
+
+  const std::string root_partition = get_partition_path(target_ssd, 2);
+  const std::string boot_partition = get_partition_path(target_ssd, 1);
+
+  // verify mnt locat
+  if (!run_program({"findmnt", "--noheadings", "--source", root_partition, "--target", root_mount}))
+  {
+    std::cerr << "[WDSYS SETUP] error: root-partition mnt verify fail\n";
+    return false;
+  }
+
+  if (!run_program({"findmnt", "--noheadings", "--source", boot_partition, "--target", boot_mount}))
+  {
+    std::cerr << "[WDSYS SETUP] error: boot-partition mnt verify fail\n";
+    return false;
+  }
+
+  printf("[WDSYS SETUP] Partition mounts verified\n");
+
+  // verify rootfs
+  const fs::path root_path = root_mount;
+
+  const std::vector<std::string> required_root_directories =
+  {
+    "etc",
+    "usr",
+    "WDSYS"
+  };
+
+  for (const auto& directory : required_root_directories)
+  {
+    const fs::path check_path = root_path / directory;
+
+    if (!fs::exists(check_path) || !fs::is_directory(check_path))
+    {
+      std::cerr << "[WDSYS SETUP] error: root-dir missing: " << directory << '\n';
+      return false;
+    }
+  }
+
+  printf("[WDSYS SETUP] rootfs verified\n");
+
+  // verify WDSYS dir
+  const fs::path wdsys_path = root_path / "WDSYS";
+
+  const std::vector<std::string> required_wdsys_directories =
+  {
+    "system_wd",
+    "api_sys",
+    "metadata",
+    "gui"
+  };
+
+  for (const auto& directory : required_wdsys_directories)
+  {
+    const fs::path check_path = wdsys_path / directory;
+
+    if (!fs::exists(check_path) || !fs::is_directory(check_path))
+    {
+      std::cerr << "[WDSYS SETUP] error: WDSYS compo missing: " << directory << '\n';
+      return false;
+    }
+  }
+
+  printf("[WDSYS SETUP] WDSYS-dir verified\n");
+
+  // verify boot-files
+  const std::vector<std::string> required_boot_files =
+  {
+    "config.txt",
+    "cmdline.txt",
+    "kernel_2712.img",
+    "initramfs.img"
+  };
+
+  for (const auto& file : required_boot_files)
+  {
+    const fs::path check_path = fs::path(boot_mount) / file;
+
+    if (!fs::exists(check_path) || !fs::is_regular_file(check_path))
+    {
+      std::cerr << "[WDSYS SETUP] error: boot-file missing: " << file << '\n';
+      return false;
+    }
+  }
+
+  printf("[WDSYS SETUP] boot-files verified\n");
+
+  // generate fs table
+  if (!GENERATE_FSTAB())
+  {
+    std::cerr << "[WDSYS SETUP] error: FSTAB gen-cret fail\n";
+    return false;
+  }
+
+  printf("[WDSYS SETUP] fs config complete\n");
+
+  // write installation completion marker
+  disksetupwriteconfig();
+
+  return true;
+}
+
+int main()
+{
+  std::cout << '\n';
+  std::cout << "============================================\n";
+  std::cout << "    WDSYS SETUP AND INSTALLATION WIZARD\n";
+  std::cout << "============================================\n\n";
+
+  printf("[WDSYS SETUP] Validating the installer enviroment..");
+  printf("[WDSYS SETUP] !!WARNING!! Please keep this installer supervised otherwise said so.");
+
+  if (validate_system() != 0)
+  {
+    std::cerr << "[WDSYS SETUP] System validation failed. Aborting. Maybe try again?\n";
+    return 1;
+  }
+
+  printf("Detecting eligible installation drives..\n");
+  if (detect_ssd() != 0)
+  {
+    std::cerr << "[WDSYS SETUP] Storage detection failed. Aborting. Maybe add an SSD?\n";
+    return 1;
+  }
+
+  std::cout << "\n[WDSYS SETUP] Available installation drives:\n";
+
+  for (size_t i = 0; i < eligible_devices.size(); ++i)
+  {
+    std::cout << "  [" << i + 1 << "]  " << eligible_devices[i] << '\n';
+  }
+
+  size_t selection = 0;
+
+  std::cout << "\n[WDSYS SETUP] Enter the drive number to install WDSYS onto: ";
+
+  if (!(std::cin >> selection))
+  {
+    std::cerr << "[WDSYS SETUP] Invalid input. Maybe you made a typo?\n";
+    return 1;
+  }
+
+  if (selection < 1 || selection > eligible_devices.size())
+  {
+    std::cerr << "[WDSYS SETUP] Invalid drive selection. Maybe try selecting a different drive?\n";
+    return 1;
+  }
+
+  target_ssd = eligible_devices[selection - 1];
+
+  std::cout << "\n[WDSYS SETUP] Selected target: " << target_ssd << '\n';
+
+  // revalidate
+  if (validate_target(target_ssd) != 0)
+  {
+    std::cerr << "[WDSYS SETUP] Target validation failed. Maybe try again?\n";
+    return 1;
+  }
+
+  if (CONFI_BEFOR() != 0)
+  {
+    std::cerr << "[WDSYS SETUP] Confirmation failed. Maybe try again?\n";
+    return 1;
+  }
+
+  // prepare selected drive
+  if (!WipeDrivePOSIX(target_ssd.c_str()))
+  {
+    std::cerr << "[WDSYS SETUP] Drive preparation failed. Maybe check your SSD then redo?\n";
+    return 1;
+  }
+
+  if (!CREATE_PARTITIONS())
+  {
+    std::cerr << "[WDSYS SETUP] Partition creation failed. Maybe retry?\n";
+    return 1;
+  }
+
+  if (!FORMAT_FILESYSTEMS())
+  {
+    std::cerr << "[WDSYS SETUP] FS formatting failed. Maybe check your flash drive and try again?";
+    return 1;
+  }
+
+  std::cout << "\n[WDSYS SETUP] Preparing mount directories.\n";
+
+  std::error_code ec;
+
+  fs::create_directories("/mnt/wdsys_boot", ec);
+
+  if (ec)
+  {
+    std::cerr << "[WDSYS SETUP] Failed to create boot mount directory: " << ec.message() << " Maybe check the boot partition and redo?" << '\n';
+    return 1;
+  }
+
+  const std::string boot_partition = get_partition_path(target_ssd, 1);
+  const std::string root_partition = get_partition_path(target_ssd, 2);
+
+  std::cout << "[WDSYS SETUP] Mounting boot partition..\n";
+
+  if (!run_program({"mount", boot_partition, "/mnt/wdsys_boot"}))
+  {
+    std::cerr << "[WDSYS SETUP] Boot partition mount failed. Maybe redo?\n";
+    return 1;
+  }
+
+  std::cout << "[WDSYS SETUP] Mounting root partition..\n";
+
+  if (!run_program({"mount", root_partition, "/mnt/wdsys_root"}))
+  {
+    std::cerr << "[WDSYS SETUP] Root partition mount failed. Maybe retry?\n";
+
+    run_program({"umount", "/mnt/wdsys_boot"});
+    return 1;
+  }
+
+  if (!IMPORT_BOOT_PARTITIONFILES())
+  {
+    std::cerr << "[WDSYS SETUP] Boot file import failed. Maybe check files on flash drive and redo?\n";
+    return 1;
+  }
+
+  if (!ROOTFS_EXTR())
+  {
+    std::cerr << "[WDSYS SETUP] ROOTFS extraction failed. Maybe check files on flash drive and redo?\n";
+    return 1;
+  }
+
+  if (!WDSYSROOT_IMPORT())
+  {
+    std::cerr << "[WDSYS SETUP] WDSYSROOT import failed. Maybe check files on flash drive and redo?\n";
+    return 1;
+  }
+
+  if (!finalize_setup())
+  {
+    std::cerr << "[WDSYS SETUP] Finalization failed. Maybe try again?\n";
+    return 1;
+  }
+
+  std::cout << "\n[WDSYS SETUP] Flushing fs writes..\n";
+
+  sync();
+
+  std::cout << "[WDSYS SETUP] Unmounting installed filesystems.\n";
+
+  if (!run_program({"umount", "/mnt/wdsys_boot"}))
+  {
+    std::cerr << "[WDSYS SETUP] Boot partition unmount failed. Maybe retry?\n";
+    return 1;
+  }
+
+  if (!run_program({"umount", "/mnt/wdsys_root"}))
+  {
+    std::cerr << "[WDSYS SETUP] Root partition unmount failed. Maybe retry?\n";
+    return 1;
+  }
+
+  std::cout << '\n';
+  std::cout << "[WDSYS SETUP] =================================\n";
+  std::cout << "[WDSYS SETUP] WDSYS Installation complete!\n";
+  std::cout << "[WDSYS SETUP] Please remove the WDSYS flash drive\n";
+  std::cout << "[WDSYS SETUP] and restart your Pi.\n";
+  std::cout << "[WDSYS SETUP] =================================\n";
+
+  return 0;
+}
