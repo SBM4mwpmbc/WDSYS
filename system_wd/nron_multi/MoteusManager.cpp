@@ -1,0 +1,447 @@
+#include "MoteusManager.h"
+#include "moteus.h"
+
+#include <iostream>
+#include <unordered_map>
+#include <memory>
+#include <exception>
+#include <cmath>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <unordered_set>
+#include <vector>
+#include <string>
+#include <mutex>
+#include <cstdint>
+
+namespace moteus = mjbots::moteus;
+
+static constexpr std::size_t MAX_CONTROLLERS = 25;
+static constexpr std::size_t MAX_ACTIONS_PER_BATCH = 32;
+static constexpr double MAX_ACTION_DURATION = 60.0;
+
+struct MoteusManager::Impl
+{
+  struct VerificationState
+  {
+    std::mutex mutex;
+    std::unordered_map<int, bool> communication_verified;
+    std::unordered_map<int, std::uint64_t> generations;
+
+    std::uint64_t next_generation = 1;
+  };
+  
+  std::shared_ptr<moteus::Transport> transport;
+  std::unordered_map<int, std::shared_ptr<moteus::Controller>> controllers;
+  std::shared_ptr<VerificationState> verification_state = std::make_shared<VerificationState>();
+  mutable std::mutex mutex;
+};
+
+MoteusManager::MoteusManager()
+  : impl(std::make_unique<Impl>())
+{
+}
+
+MoteusManager::~MoteusManager() = default;
+
+bool MoteusManager::Initialize(const std::string& config_path)
+{
+  if (impl->transport)
+  {
+    std::cerr << "[WDSYS MOTEUSMANAGER] alr init\n";
+    return true;
+  }
+
+  std::cout << "[WDSYS MOTEUSMANAGER] initfunc\n";
+
+  try
+  {
+    impl->transport = moteus::Controller::MakeSingletonTransport({});
+
+    if (!impl->transport)
+    {
+      std::cerr << "[WDSYS MOTEUSMANAGER] error: transport cret fail\n";
+      return false;
+    }
+  }
+  catch (const std::exception& e)
+  {
+    std::cerr << "[WDSYS MOTEUSMANAGER] error init: " << e.what() << '\n';
+
+    return false;
+  }
+
+  std::cout << "[WDSYS MOTEUSMANAGER] Transport created\n";
+
+  if (!LoadControllerConfig(config_path))
+  {
+    std::cerr << "[WDSYS MOTEUS] error: controller-config fail\n";
+    Shutdown();
+    return false;
+  }
+
+  return true;
+}
+
+
+bool MoteusManager::LoadControllerConfig(const std::string& config_path)
+{
+  using json = nlohmann::json;
+
+  std::ifstream file(config_path);
+
+    if (!file.is_open())
+    {
+        std::cerr << "[WDSYS MOTEUS] error: config-miss\n";
+        return false;
+    }
+
+    try
+    {
+        json config;
+        file >> config;
+
+        if (!config.is_object() || !config.contains("controllers") || !config["controllers"].is_array())
+        {
+            std::cerr << "[WDSYS MOTEUS] error: bad config-format\n";
+            return false;
+        }
+
+        std::unordered_set<int> configured_ids;
+
+        // validate entire config before doing crap
+        for (const auto& entry : config["controllers"])
+        {
+            if (!entry.is_number_integer())
+            {
+                std::cerr << "[WDSYS MOTEUS] error: bad can_id entry\n";
+                return false;
+            }
+
+            const int can_id = entry.get<int>();
+
+            if (can_id < 1 || can_id > 127)
+            {
+                std::cerr << "[WDSYS MOTEUS] error: can_id rangeout\n";
+                return false;
+            }
+
+            if (!configured_ids.insert(can_id).second)
+            {
+                std::cerr << "[WDSYS MOTEUS] error: dup can_id\n";
+                return false;
+            }
+
+            if (HasController(can_id))
+            {
+                std::cerr << "[WDSYS MOTEUS] error: can_id reg alr\n";
+                return false;
+            }
+        }
+
+        if (configured_ids.size() > MAX_CONTROLLERS || ControllerCount() + configured_ids.size() > MAX_CONTROLLERS)
+        {
+            std::cerr << "[WDSYS MOTEUS] error: controller-limit\n";
+            return false;
+        }
+
+        // Register only after every entry has passed validation.
+        std::vector<int> registered_ids;
+
+        for (const int can_id : configured_ids)
+        {
+            if (!RegisterController(can_id))
+            {
+                std::cerr << "[WDSYS MOTEUS] error: reg-fail, rollback\n";
+
+                for (const int registered_id : registered_ids)
+                {
+                    UnregisterController(registered_id);
+                }
+
+                return false;
+            }
+
+            registered_ids.push_back(can_id);
+        }
+
+        std::cout << "[WDSYS MOTEUS] CONFIG LOADED: " << ControllerCount() << " CONTROLLER(S)\n";
+
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "[WDSYS MOTEUS] error: config prse fail: " << e.what() << '\n';
+
+        return false;
+    }
+}
+
+
+void MoteusManager::Shutdown()
+{
+    if (!impl->transport)
+    {
+        return;
+    }
+
+    std::cout << "[WDSYS MOTEUSMANAGER] Shutting down...\n";
+
+    impl->controllers.clear();
+    impl->transport.reset();
+    impl->communication_verified.clear();
+
+    std::cout << "[WDSYS MOTEUSMANAGER] Shutdown complete\n";
+}
+
+bool MoteusManager::IsInitialized() const
+{
+    return static_cast<bool>(impl->transport);
+}
+
+bool MoteusManager::HasController(int can_id) const
+{
+    return impl->controllers.find(can_id) != impl->controllers.end();
+}
+
+std::size_t MoteusManager::ControllerCount() const
+{
+    return impl->controllers.size();
+}
+
+std::vector<ControllerStatus> MoteusManager::GetControllerStatus() const
+{
+  std::vector<ControllerStatus> status;
+
+  std::lock_guard<std::mutex> controller_lock(impl->mutex);
+  std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
+
+  status.reserve(impl->controllers.size());
+
+  for (const auto& [can_id, controller] : impl->controllers)
+  {
+    auto it = impl->verification_state->communication_verified.find(can_id);
+
+    const bool verified = it != impl->verification_state->communication_verified.end() && it->second;
+
+    status.push_back({can_id, controller != nullptr, communication_verified});
+  }
+
+  return status;
+}
+
+bool MoteusManager::RegisterController(int can_id)
+{
+  if (can_id < 1 || can_id > 127)
+  {
+    std::cerr << "[WDSYS MOTEUS] error: bad can_id\n";
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(impl->mutex);
+
+  if (!impl->transport)
+  {
+    std::cerr << "[WDSYS MOTEUS] error: noinit\n";
+    return false;
+  }
+
+  if (impl->controllers.find(can_id) != impl->controllers.end())
+  {
+    std::cerr << "[WDSYS MOTEUS] error: controller-reg alr\n";
+    return false;
+  }
+
+  if (impl->controllers.size() >= MAX_CONTROLLERS)
+  {
+    std::cerr << "[WDSYS MOTEUS] error: controller-limit reach\n";
+    return false;
+  }
+
+  try
+  {
+    moteus::Controller::Options options;
+    options.id = can_id;
+    options.transport = impl->transport;
+
+    auto controller = std::make_shared<moteus::Controller>(options);
+
+    impl->controllers.emplace(can_id, std::move(controller));
+
+    {
+      std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
+
+      impl->verification_state->communication_verified[can_id] = false;
+
+      {
+	std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
+
+	auto& state = *impl->verification_state;
+
+	state.communication_verified[can_id] = false;
+	state.generations[can_id] = state.next_generation++;
+      }
+    }
+  }
+  catch (const std::exception& e)
+  {
+    std::cerr << "[WDSYS MOTEUS] error: controller-reg fail: " << e.what() << '\n';
+    return false;
+  }
+
+  std::cout << "[WDSYS MOTEUS] registered controller " << can_id << '\n';
+  return true;
+}
+
+bool MoteusManager::UnregisterController(int can_id)
+{
+  std::lock_guard<std::mutex> lock(impl->mutex);
+
+  auto it = impl->controllers.find(can_id);
+
+  if (it == impl->controllers.end())
+  {
+    std::cerr << "[WDSYS MOTEUS] error: controller-reg false\n";
+    return false;
+  }
+
+  impl->controllers.erase(it);
+
+  {
+    std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
+    impl->verification_state->communication_verified.erase(can_id);
+  }
+
+  std::cout << "[WDSYS MOTEUS] Unregistered controller " << can_id << '\n';
+  return true;
+}
+
+bool MoteusManager::SubmitActions(const std::vector<MotorAction>& actions)
+{
+    // check init
+    if (!IsInitialized())
+    {
+        std::cerr << "[WDSYS MOTEUS] error: noinit\n";
+        return false;
+    }
+
+    // remove empty batches
+    if (actions.empty())
+    {
+        std::cerr << "[WDSYS MOTEUS] error: empty-batch\n";
+        return false;
+    }
+
+    // prevent excessive batches
+    if (actions.size() > MAX_ACTIONS_PER_BATCH)
+    {
+        std::cerr << "[WDSYS MOTEUS] error: action-batch oversized\n";
+        return false;
+    }
+
+    // validate every action before accepting crap
+    for (const auto& action : actions)
+    {
+        // validate actions
+        switch (action.type)
+        {
+            case MotorActionType::Wave:
+            case MotorActionType::TurnHead:
+            case MotorActionType::TurnBody:
+            case MotorActionType::BendDown:
+            case MotorActionType::Spin:
+            case MotorActionType::Walk:
+            case MotorActionType::JogRun:
+            case MotorActionType::GrabObject:
+                break;
+
+            default:
+                std::cerr << "[WDSYS MOTEUS] error: unknown action.type\n";
+                return false;
+        }
+
+        // turnhead only supports variants (rn)
+        if (action.type == MotorActionType::TurnHead)
+        {
+            switch (action.variant)
+            {
+                case ActionVariant::None:
+                case ActionVariant::SideToSide:
+                case ActionVariant::LookBothWays:
+                    break;
+
+                default:
+                    std::cerr << "[WDSYS MOTEUS] error: bad head-variant\n";
+                    return false;
+            }
+        }
+        else if (action.variant != ActionVariant::None)
+        {
+            std::cerr << "[WDSYS MOTEUS] error: variant-unsupported\n";
+            return false;
+        }
+
+        // validate opt dur
+        if (action.duration_seconds.has_value())
+        {
+            double duration = action.duration_seconds.value();
+
+            if (!std::isfinite(duration) || duration <= 0.0 || duration > MAX_ACTION_DURATION)
+            {
+                std::cerr << "[WDSYS MOTEUS] error: bad action-dur\n";
+                return false;
+            }
+        }
+    }
+
+    std::cout << "[WDSYS MOTEUS] ACCEPTED " << actions.size() << " ACTION(S)\n";
+
+    return true;
+}
+
+bool MoteusManager::VerifyControllerCommunication(int can_id)
+{
+  std::shared_ptr<moteus::Controller> controller;
+  auto state = impl->verification_state;
+
+  {
+    std::lock_guard<std::mutex> lock(impl->mutex);
+
+    auto it = impl->controllers.find(can_id);
+
+    if (it == impl->controllers.end() || !it->second)
+    {
+      std::cerr << "[WDSYS MOTEUS] error: controller-reg no\n";
+      return false;
+    }
+
+    controller = it->second;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->verified[can_id] = false;
+  }
+
+  auto result = std::make_shared<moteus::Controller::Result>();
+
+  controller->AsyncQuery(result.get(), [result, controller, state, can_id](int error) {
+      const bool verified = (error == 0);
+
+      {
+	std::lock_guard<std::mutex> lock(state->mutex);
+	state->verified[can_id] = verified;
+      }
+
+      if (verified)
+      {
+	std::cout << "[WDSYS MOTEUS] Controller " << can_id << " communication verified\n";
+      }
+      else
+      {
+	std::cerr << "[WDSYS MOTEUS] error: controller" << can_id << " verif-fail: " << error << '\n';
+      }
+  });
+
+  return true;
+}

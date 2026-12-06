@@ -27,7 +27,7 @@ echo
 ip link set lo up
 
 echo
-echo "[WDSYS /init] Loading M.2 cell kernel drivers (PCIe/MHI modes with USB 3.0)
+echo "[WDSYS /init] Loading M.2 cell kernel drivers (PCIe/MHI modes with USB 3.0)"
 echo
 
 depmod -a 2>/dev/null

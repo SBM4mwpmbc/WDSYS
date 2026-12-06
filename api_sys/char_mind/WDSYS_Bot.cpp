@@ -34,6 +34,8 @@
 #include <stdint.h>
 #include <cstdio>
 #include <httplib/httplib.h>
+#include <optional>
+#include "MoteusManager.h"
 
 // some namespaces and some global vars
 
@@ -65,6 +67,142 @@ cv::Mat frame;
 whisper_context_params ctx_params = whisper_context_default_params();
 
 whisper_context* ctx = whisper_init_from_file_with_params("C:\\WDSYS\\api_sys\\char_mind\\whisper\\ggml-base.en.bin", ctx_params);
+
+struct ParsedResponse
+{
+  std::string dialogue;
+  std::vector<std::string> actions;
+};
+
+std::optional<MotorAction> ParseMotorAction(const std::string& action)
+{
+  std::string normalized = action;
+
+  std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c)
+  {
+    return static_cast<char>(std::tolower(c));
+  });
+
+  normalized = trim(normalized);
+
+  if (normalized.find("look both ways") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::TurnHead, ActionVariant::LookBothWays};
+  }
+
+  if (normalized.find("side to side") != std::string::npos || normalized.find("turn head") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::TurnHead, ActionVariant::SideToSide};
+  }
+
+  if (normalized.find("wave") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::Wave};
+  }
+
+  if (normalized.find("bend down") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::BendDown};
+  }
+
+  if (normalized.find("spin") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::Spin};
+  }
+
+  if (normalized.find("turn body") != std::string::npos || normalized.find("turn around") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::TurnBody};
+  }
+
+  if (normalized.find("walk") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::Walk};
+  }
+
+  if (normalized.find("jog") != std::string::npos || normalized.find("run") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::JogRun};
+  }
+
+  if (normalized.find("grab") != std::string::npos)
+  {
+    return MotorAction{MotorActionType::GrabObject};
+  }
+
+  return std::nullopt;
+}
+
+std::vector<MotorAction> ParseAllActions(const std::vector<std::string>& actions)
+{
+  std::vector<MotorAction> parsed_actions;
+
+  for (const std::string& action : actions)
+  {
+    auto parsed = ParseMotorAction(action);
+
+    if (parsed.has_value())
+    {
+      parsed_actions.push_back(parsed.value());
+    }
+    else
+    {
+      std::cerr << "[WDSYS BOT] error: unsupported action: " << action << '\n';
+    }
+  }
+
+  return parsed_actions;
+}
+
+bool SubmitParsedActions(const ParsedResponse& parsed, MoteusManager& moteus_manager)
+{
+  // nothin to submit
+  if (parsed.actions.empty())
+  {
+    return true;
+  }
+
+  // convert text actions into motoraction obj
+  std::vector<MotorAction> motor_actions = ParseAllActions(parsed.actions);
+
+  // reject entire batch if action was unsupported
+  if (motor_actions.size() != parsed.actions.size())
+  {
+    std::cerr << "[WDSYS BOT] error: action-batch reject\n";
+    return false;
+  }
+
+  // send validated actions to moteusmanager
+  return moteus_manager.SubmitActions(motor_actions);
+}
+
+bool HandleBotResponse(const std::string& response, MoteusManager& moteus_manager)
+{
+  if (response.empty())
+  {
+    std::cerr << "[WDSYS BOT] error: AI-respn empty\n";
+    return false;
+  }
+
+  ParsedResponse parsed = ProcessResponse(response);
+
+  // dialogue is handled sep by speech subsys
+  if (!parsed.dialogue.empty())
+  {
+    std::cout << "[WDSYS BOT] Dialogue: " << parsed.dialogue << '\n';
+    // speech inte
+  }
+
+  if (!parsed.actions.empty())
+  {
+    if (!SubmitParsedActions(parsed, moteus_manager))
+    {
+      std::cerr << "[WDSYS BOT] error: action-submiss fail\n";
+      return false;
+    }
+  }
+  return true;
+}
 
 // load configs
 
@@ -326,28 +464,76 @@ json load_system_prompt(const std::string& file_path = "personality.json")
     }
 }
 
-json parse_line(PRSE_RESPN)
+std::string ExtractDialogue(const std::string& response)
 {
-  json dialogue;
-  bool instext = false;
+  std::string dialogue;
+  bool inside_action = false;
 
-  for (int c : response)
+  for (char c : response)
   {
     if (c == '*')
     {
-      instext = !instext;
+      inside_action = !inside_action;
       continue;
     }
 
-    if (!instext)
+    if (!inside_action)
     {
       dialogue += c;
     }
   }
-  return dialogue;
+
+  return trim(dialogue);
 }
 
-std::vector<std::string> ExtractActions(const std::string& response);
+std::vector<std::string> ExtractActions(const std::string& response)
+{
+  std::vector<std::string> actions;
+
+  bool inside_action = false;
+  std::string current_action;
+
+  for (char c : response)
+  {
+    if (c == '*')
+    {
+      if (inside_action)
+      {
+	std::string action = trim(current_action);
+
+	if (!action.empty())
+	{
+	  actions.push_back(action);
+	}
+
+	current_action.clear();
+	inside_action = false;
+      }
+      else
+      {
+	inside_action = true;
+      }
+
+      continue;
+    }
+
+    if (inside_action)
+    {
+      current_action += c;
+    }
+  }
+
+  return actions;
+}
+
+ParsedResponse ProcessResponse(const std::string& response)
+{
+  ParsedResponse parsed;
+  parsed.dialogue = ExtractDialogue(response);
+  parsed.actions = ExtractActions(response);
+
+  return parsed;
+}
 
 std::string get_chat_response(const char* user_input, const std::string& file_path = "personality.json")
 {
@@ -372,24 +558,29 @@ std::string get_chat_response(const char* user_input, const std::string& file_pa
         })}
     };
 
-	auto res = client.Get("/api/generate", user_input, "application/json");
-	json response = res;
-	
-    if (response.status_code == 200)
+    auto res = client.Post("/api/generate", data.dump(), "application/json");
+
+    if (!res)
     {
-        json response_json = response.json();
-		if (response_json.find('*') != std::string::npos)
-		{
-			parse_line();
-		}
-		else
-		{
-			return response_json["choices"][0]["message"]["content"].get<std::string>();
-		}
+      std::cerr << "[WDSYS BOT] error: locahostcnnct fail\n";
+      return "";
     }
-    else
+
+    if (res->status != 200)
     {
-        return "";
+      std::cerr << "[WDSYS BOT] error: HTTP " << res->status << '\n';
+      return "";
+    }
+
+    try
+    {
+      json response_json = json::parse(res->body);
+      return response_json["choices"][0]["message"]["content"].get<std::string>();
+    }
+    catch (const std::exception& e)
+    {
+      std::cerr << "[WDSYS BOT] error: bad-respn: " << e.what() << '\n';
+      return "";
     }
 }
 
@@ -693,7 +884,7 @@ std::string check_for_depart()
   }
 }
 
-int BTMN(void)
+int BTMN(MoteusManager& moteus_manager)
 {
   config_read();
   load_known_faces();
@@ -746,47 +937,65 @@ int BTMN(void)
 	   auto_update_memory(user_input, response);
 	}
 	else if (user_input == "What does this say?" || "Read this" || "Can you read this please?" || "Can you read this?")
-    {
-	    cv::Mat frame = capture_webcam_frame();
-        std::string text = read_text_from_frame(frame).trim();
-		if (text)
         {
-          json response = "It says ", text, " or whatever.\n";
-		}
-		else
-        {
-		  json response = "There's no text there? Jeez, I hate pranks like this...\n";
-		}
+	  cv::Mat frame = capture_webcam_frame();
+	  std::string text = read_text_from_frame(frame).trim();
+	  if (text)
+          {
+	    json response = "It says ", text, " or whatever.\n";
+	  }
+	  else
+          {
+	    json response = "There's no text there? Jeez, I hate pranks like this...\n";
+	  }
 	}
 	else if (user_input == "Who do you see?" || "Who's there?" || "Who is there?" || "Is there anyone there?" || "Anyone there?")
 	{
-		cv::Mat frame = capture_webcam_frame();
-		const char* faces_desc = describe_faces_in_frame(frame);
-		printf("%d\n", faces_desc);
-		auto_update_memory(user_input, faces_desc);
+	  cv::Mat frame = capture_webcam_frame();
+	  const char* faces_desc = describe_faces_in_frame(frame);
+	  printf("%d\n", faces_desc);
+	  auto_update_memory(user_input, faces_desc);
 	}
 	else if (user_input == "Objects?" || "look!" || "Look!" || "Look there" || "Look over there")
-    {
-		cv::Mat frame = capture_webcam_frame();
-		const char* faces_description = describe_faces_in_frame(frame);
-		std::string obj_desc = detect_objects_from_frame(frame);
-		json response = faces_desc, "I also see ", obj_desc;
-		auto_update_memory(user_input, response);
+	{
+	  cv::Mat frame = capture_webcam_frame();
+	  const char* faces_description = describe_faces_in_frame(frame);
+	  std::string obj_desc = detect_objects_from_frame(frame);
+	  json response = faces_desc, "I also see ", obj_desc;
+	  auto_update_memory(user_input, response);
 	}
 	else
-    {
-		json response = get_chat_response(user_input);
-		printf("%d\n", response);
-		auto_update_memory(user_input, response);
+	{
+	  std::string response = get_chat_response(user_input);
+
+	  if (response.empty())
+	  {
+	    continue;
+	  }
+
+	  HandleBotResponse(response, moteus_manager);
+
+	  auto_update_memory(user_input.c_str(), response.c_str());
 	}
 }
 
 int main(void)
 {
-	bool loop = true;
+  MoteusManager moteus_manager;
 
-	while (loop == true)
-    {
-		BTMN();
-	}
+  if (!moteus_manager.Initialize())
+  {
+    std::cerr << "[WDSYS BOT] error: moteus-init fail\n";
+    return 1;
+  }
+  
+  bool loop = true;
+
+  while (loop == true)
+  {
+    BTMN();
+  }
+
+  moteus_manager.Shutdown();
+  return 0;
 }
