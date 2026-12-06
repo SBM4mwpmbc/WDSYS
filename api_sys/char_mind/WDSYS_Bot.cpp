@@ -36,31 +36,54 @@
 #include <httplib/httplib.h>
 #include <optional>
 #include "MoteusManager.h"
+#include <initializer_list>
+#include <iomanip>
+#include <sstream>
+#include <dlib/dnn.h>
 
 // some namespaces and some global vars
+
+static std::string trim(const std::string& text);
+std::string read_text_from_frame();
+std::string describe_faces_in_frame();
+std::string detect_obj_from_frame();
+std::string get_chat_response(const char* user_input);
+bool precise_wakeword_detected(const std::string& transcript);
+std::string hybrid_recognize_speech();
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
 
 const char* base_url = "localhost";
 int port = 8900;
 
 httplib::Client client(base_url, port);
-auto res = client.Get("/api/generate", user_input, "application/json");
 
-json response = res;
-
-auto now = std::chrono::system_clock::now();
-std::time_t time_now = std::chrono::system_clock::to_time_t(now);
-std::tm local_time{};
-localtime_s(&local_time, &time_now);
-std::ostringstream timestamp;
-timestamp << std::put_time(&local_time, "%Y-%m-%d %H:%M:%S");
-
-using json = nlohmann::json;
-namespace fs = std::filesystem;
 const char* MICROPHONE_INDEX = "microphone_index.hpp";
 const char* sr = "portaudio.h";
+
 std::string MEMORY_FILE = "mrmy.json";
 const char* whisper = "whisper.h";
+
 cv::Mat frame;
+
+std::string current_timestamp()
+{
+  const auto now = std::chrono::system_clock::now();
+  const std::time_t time_now = std::chrono::system_clock::to_time_t(now);
+
+  std::tm local_time{};
+#ifdef _WIN32
+  localtime_s(&local_time, &time_now);
+#else
+  localtime_r(&time_now, &local_time);
+#endif
+
+  std::ostringstream timestamp;
+  timestamp << std::put_time(&local_time, "%Y-%m-%d %H:%M:%S");
+
+  return timestamp.str();
+}
 
 // whisper context params
 
@@ -73,6 +96,8 @@ struct ParsedResponse
   std::string dialogue;
   std::vector<std::string> actions;
 };
+
+ParsedResponse ProcessResponse(const std::string& response);
 
 std::optional<MotorAction> ParseMotorAction(const std::string& action)
 {
@@ -212,20 +237,61 @@ json configread(void)
 
     if (!file.is_open())
     {
-        throw std::runtime_error("CONFIG LOAD ERR");
+        throw std::runtime_error("[WDSYS BOT] error: config-load fail\n");
     }
 
     json CONFIG;
     file >> CONFIG;
-    file.close();
 
-    std::vector<std::string> WAKE_WORDS = CONFIG.value("wake_words", std::vector<std::string>{});
-    std::vector<std::string> WAKE_PREFIXES = CONFIG.value("wake_prefixes", std::vector<std::string>{"", "ok ", "hay ", "hey "});
-	std::vector<std::string> DEV_MODE = CONFIG.value("dev", std::vector<std::string>{"false"});
+    if (!CONFIG.is_object())
+    {
+      throw std::runtime_error("[WDSYS BOT] error: config-root not a JSON obj\n");
+    }
 
-    std::string USER_NAME = CONFIG.at("user_name").get<std::string>();
+    if (!CONFIG.contains("user_name") || !CONFIG["user_name"].is_string())
+    {
+      throw std::runtime_error("[WDSYS BOT] error: bad config-username\n");
+    }
 
     return CONFIG;
+}
+
+// MASSIVE namespace
+namespace dlib_face_model
+{
+  using namespace dlib;
+
+  template <template <int, template<typename> class, int, typename> class block, int N, template<typename> class BN, typename SUBNET>
+  using residual = add_prev1<block<N, BN, 1, tag1<SUBNET>>>;
+
+  template <template <int, template<typename> class, int, typename> class block, int N, template<typename> class BN, typename SUBNET>
+  using residual_down = add_prev2<avg_pool<2, 2, 2, 2, skip1<tag2<block<N, BN, 2, tag1<SUBNET>>>>>>;
+
+  template <int N, template<typename> class BN, int stride, typename SUBNET>
+  using block = BN<con<N, 3, 3, 1, 1, relu<BN<con<N, 3, 3, stride, stride, SUBNET>>>>>;
+
+  template <int N, typename SUBNET>
+  using ares = relu<residual<block, N, affine, SUBNET>>;
+
+  template <int N, typename SUBNET>
+  using ares_down = relu<residual_down<block, N, affine, SUBNET>>;
+
+  template <typename SUBNET>
+  using alevel0 = ares_down<256, SUBNET>;
+
+  template <typename SUBNET>
+  using alevel1 = ares<256, ares<256, ares_down<256, SUBNET>>>;
+
+  template <typename SUBNET>
+  using alevel2 = ares<128, ares<128, ares_down<128, SUBNET>>>;
+
+  template <typename SUBNET>
+  using alevel3 = ares<64, ares<64, ares<64, ares_down<64, SUBNET>>>>;
+
+  template <typename SUBNET>
+  using alevel4 = ares<32, ares<32, ares<32, SUBNET>>>;
+
+  using anet_type = loss_metric<fc_no_bias<128, avg_pool_everything<alevel0<alevel1<alevel2<alevel3<alevel4<max_pool<3, 3, 2, 2, relu<affine<con<32, 7, 7, 2, 2, input_rgb_image_sized<150>>>>>>>>>>>>>;
 }
 
 // global var
@@ -234,14 +300,57 @@ std::vector<dlib::matrix<float, 0, 1>> face_encodings;
 std::vector<std::string> known_face_names;
 std::string current_speaker = "Unknown";
 std::vector<std::string> temp_memory_cache;
+dlib::frontal_face_detector face_detector = dlib::get_frontal_face_detector();
+dlib::shape_predictor shape_predictor;
+dlib::anet_type face_rec_model;
+bool face_models_initialized = false;
 
-json config = configread();
+json config;
 
-std::vector<std::string> WAKE_WORDS =  config.value("wake_words", std::vector<std::string>{});
+std::vector<std::string> WAKE_WORDS;
+std::vector<std::string> WAKE_PREFIXES = {
+    "", "ok ", "hay ", "hey "
+};
 
-std::vector<std::string> WAKE_PREFIXES =  config.value("wake_prefixes", std::vector<std::st ing>{"", "ok ", "hay ", "hey "});
+std::string USER_NAME;
 
-std::string USER_NAME = config.at("user_name").get<std::string>();
+// initalize face models
+bool initialize_face_models(const std::string& model_dir = "/WDSYS/api_sys/char_mind")
+{
+  const fs::path directory(model_dir);
+
+  const auto landmark_path = directory / "shape_predictor_5_face_landmarks.dat";
+
+  const auto resnet_path = directory / "dlib_face_recognition_resnet_model_v1.dat";
+
+  if (!fs::is_regular_file(landmark_path) || !fs::is_regular_file(resnet_path))
+  {
+    std::cerr << "[WDSYS BOT] error: model-files missing\n";
+    return false;
+  }
+
+  try
+  {
+    std::cout << "[WDSYS BOT] Loading landmark predictor.\n";
+
+    dlib::deserialize(landmark_path.string()) >> shape_predictor;
+
+    std::cout << "[WDSYS BOT] Loading ResNet model\n";
+    dlib::deserialize(resnet_path.string()) >> face_rec_model;
+
+    face_models_initialized = true;
+
+    std::cout << "[WDSYS BOT] Both models loaded.\n";
+    return true;
+  }
+  catch (const std::exception& e)
+  {
+    face_models_initialized = false;
+
+    std::cerr << "[WDSYS FACE] error: model-load fail: " << e.what() << '\n';
+    return false;
+  }
+}
 
 // transcribe audio from the mic
 
@@ -277,7 +386,7 @@ std::string transcribe_audio(whisper_context* ctx, const std::vector<float>& aud
 
 // load faces that are known
 
-bool load_known_faces(const std::string& folder = "C:\\WDSYS\\gui\\assets\\default")
+bool load_known_faces(const std::string& folder = "/WDSYS/gui/face/assets/default")
 {
     if (!fs::exists(folder))
     {
@@ -417,14 +526,14 @@ void auto_update_memory(const char* user_input, const char* ai_reply)
 
     if (cleaned_user_input.size() > 5 && cleaned_user_input.size() < 300 && !entry_exists(memory, "user", cleaned_user_input))
     {
-        memory.push_back({{"role", "user"}, {"content", cleaned_user_input}, {"time", timestamp.str()}});
+      memory.push_back({{"role", "user"}, {"content", cleaned_user_input}, {"time", current_timestamp()}});
 
         temp_memory_cache.push_back(cleaned_user_input);
     }
     
     if (cleaned_ai_reply.size() > 5 && cleaned_ai_reply.size() < 300 && !entry_exists(memory, "ai", cleaned_ai_reply))
     {
-        memory.push_back({{"role", "ai"}, {"content", cleaned_ai_reply}, {"time", timestamp.str()}});
+        memory.push_back({{"role", "ai"}, {"content", cleaned_ai_reply}, {"time", current_timestamp()}});
 
         temp_memory_cache.push_back(cleaned_ai_reply);
     }
@@ -539,7 +648,7 @@ std::string get_chat_response(const char* user_input, const std::string& file_pa
 {
     json system_prompt_content = load_system_prompt(file_path);
 
-    if (user_input.empty())
+    if (user_input == nullptr || user_input[0] == '\0')
     {
       return "";
     }
@@ -627,9 +736,8 @@ std::string read_text_from_frame()
     {
         return "";
     }
-    std::string text = image_to_text(frame);
 
-    return text;
+    return image_to_text;
 }
 
 std::string detect_obj_from_frame()
@@ -684,15 +792,16 @@ std::string detect_obj_from_frame()
   return result;
 }
 
-const char* describe_faces_in_frame()
+std::string describe_faces_in_frame()
 {
-  if (frame == NULL)
+  if (frame.empty())
   {
     return "I can't see anything.";
   }
 
-  cv::cvtColor rgb_frame(frame, cv::COLOR_BGR2RGB);
-  std::vector<std::string> face_encodings = std::vector<dlib::matrix<float, 0, 1>> face_encodings;
+  cv::Mat rgb_frame;
+  cv::cvtColor(frame, rgb_frame, cv::COLOR_BGR2RGB);
+  std::vector<dlib::matrix<float, 0, 1>> face_encodings;
 
   if (!face_encoding)
   {
@@ -754,12 +863,13 @@ const char* describe_faces_in_frame()
 const char* recognize_face_greeting()
 {
   frame = capture_webcam_frame();
-  if (frame == NULL)
+  if (frame.empty())
   {
     return "CAMERA ERR";
   }
 
-  cv::cvtColor rgb_frame(frame, cv::COLOR_BGR2RGB);
+  cv::Mat rgb_frame;
+  cv::cvtColor(frame, rgb_frame, cv::COLOR_BGR2RGB);
 
   std::vector<dlib::matrix<float, 0, 1>> face_encodings;
 
@@ -836,38 +946,78 @@ double similarity_ratio(const std::string& a, const std::string& b)
   return 1.0 - static_cast<double>(distance) / std::max(m, n);
 }
 
-bool precise_wakeword_detected()
+bool precise_wakeword_detected(const std::string& transcript)
 {
-  std::vector<std::string> wake_phrases;
+  auto normalize = [](std::string value)
+  {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+
+    const auto start = value.find_first_not_of(" \t\n\r");
+
+    if (start == std::string::npos)
+    {
+      return std::string{};
+    }
+
+    const auto end = value.find_last_not_of(" \t\n\r");
+    value = value.substr(start, end - start + 1);
+
+    value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char c) {
+      return std::ispunct(c);
+    }), value.end());
+
+    return value;
+  };
+
+  const std::string normalized_text = normalize(transcript);
+
+  if (normalized_text.empty())
+  {
+    return false;
+  }
 
   for (const auto& prefix : WAKE_PREFIXES)
   {
     for (const auto& word : WAKE_WORDS)
     {
-      wake_phrases.push_back(prefix + word);
+      const std::string phrase = normalize(prefix + word);
+
+      if (phrase.empty())
+      {
+	continue;
+      }
+
+      if (normalized_text == phrase || similarity_ratio(normalized_text, phrase) > 0.85)
+      {
+	return true;
+      }
     }
   }
 
-  std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c)
+  return false;
+}
+
+bool check_for_depart(const std::string& user_text)
+{
+  static const std::vector<std::string> farewell_phrases =
   {
-    return static_cast<char>(std::tolower(c));
-  });
+    "bye",
+    "see you",
+    "cya",
+    "see ya",
+    "goodbye",
+    "Bye",
+    "See you",
+    "Cya",
+    "See ya",
+    "Goodbye"
+  };
 
-  auto start = text.find_first_not_of(" \t\n\r");
-  auto end = text.find_last_not_of(" \t\n\r");
-
-  text = (start == std::string::npos) ? "" : text.substr(start, end = start + 1);
-
-  text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char c)
+  for (const auto& phrase : farewell_phrases)
   {
-    return std::ispunct(c);
-  }), text.end());
-
-  for (const auto& phrase : wake_phrases)
-  {
-    double similarity = similarity_ratio(text, phrase);
-
-    if (similarity > 0.85 || const auto& phrase : text)
+    if (user_text == phrase || user_text.find(phrase) != std::string::npos)
     {
       return true;
     }
@@ -876,28 +1026,17 @@ bool precise_wakeword_detected()
   return false;
 }
 
-std::string check_for_depart()
-{
-  if (const auto& word : user_input == "bye" ||  "see you" || "cya" || "see ya" ||  "goodbye")
-  {
-    return "See ya";
-  }
-}
-
 int BTMN(MoteusManager& moteus_manager)
 {
-  config_read();
-  load_known_faces();
+  static bool in_conversation = false;
 
-  bool in_conversation = false;
-
-  while (true)
+  if (!in_conversation)
   {
-    if (in_coversation == true)
+    while (!in_conversation)
     {
-      std::string wake_text = hybrid_recognize_speech(double timeout = 0, double phrase_time_limit = 6);
+      std::string wake_text = hybrid_recognize_speech();
 
-      if (wake_text && precise_wakeword_detected())
+      if (!wake_text.empty() && precise_wakeword_detected(wake_text))
       {
 	in_conversation = true;
 	if (current_speaker == "Unknown")
@@ -905,20 +1044,27 @@ int BTMN(MoteusManager& moteus_manager)
 	  current_speaker = USER_NAME;
 	}
 
-	printf(recognize_face_greeting());
+	printf("%s\n", recognize_face_greeting().c_str());
       }
 
-      continue;
     }
 
-    user_input = hybrid_recognize_speech(double timeout = 8, double phrase_time_limit = 22.5);
+    return 0;
+  }
 
-    if (!user_input)
+
+    user_input = hybrid_recognize_speech();
+
+    if (user_input.empty())
     {
-      continue;
+      return 0;
     }
 
-    const char* user_text_lower = user_input.tolower();
+    std::string user_text_lower = user_input;
+
+    std::transform(user_text_lower.begin(), user_text_lower.end(), user_text_lower.begin(), [](unsigned char c) {
+      return static_cast<char(std::tolower(c));
+    });
 
     if (check_for_depart(user_text_lower))
     {
@@ -927,60 +1073,164 @@ int BTMN(MoteusManager& moteus_manager)
 	  
       in_conversation = false;
       current_speaker = "Unknown";
-      continue;
+      return 0;
     } // below, i still dont know if it applies to actual mind, but who cares
-    else if (user_input == "What time is it?" || "What's the time?" || "What is the time right now?") // or hell
+    else if (user_text_lower == "what time is it" || user_text_lower == "whats the time" || user_text_lower == "what is the time right now") // or hell
 	{
-	   cv::Mat frame = capture_webcam_frame();
-	   json response = "It is currently ", timestamp; // i dont even know if this is right lolz
-	   printf("%d\n", response);
-	   auto_update_memory(user_input, response);
+	  std::string current_time = current_timestamp();
+
+	  json response = {
+	    {"dialogue", "It is currently " + current_time}
+	  };
+
+	  std::cout << response.dump(2) << '\n';
+	  auto_update_memory(user_input.c_str(), response_text.c_str());
+	  return 0;
 	}
-	else if (user_input == "What does this say?" || "Read this" || "Can you read this please?" || "Can you read this?")
+	else if (user_text_lower == "what does this say" || user_text_lower == "read this" || user_text_lower == "can you read this please" || user_text_lower == "can you read this")
         {
-	  cv::Mat frame = capture_webcam_frame();
-	  std::string text = read_text_from_frame(frame).trim();
-	  if (text)
-          {
-	    json response = "It says ", text, " or whatever.\n";
+	  frame = capture_webcam_frame();
+	  std::string text = trim(read_text_from_frame());
+
+	  json response;
+	  
+	  if (!detected_text.empty())
+	  {
+	    response = {
+	      {"dialogue", "It says " + text}
+	    };
 	  }
 	  else
-          {
-	    json response = "There's no text there? Jeez, I hate pranks like this...\n";
+	  {
+	    json response = {
+	      {"dialogue", "There's no text there? Jeez, I hate pranks like this.."}
+	    };
 	  }
+
+	  std::string response_text = response.dump();
+
+	  auto_update_memory(user_input.c_str(), response_text.c_str());
+	  return 0;
 	}
-	else if (user_input == "Who do you see?" || "Who's there?" || "Who is there?" || "Is there anyone there?" || "Anyone there?")
+	else if (user_text_lower == "who do you see" || user_text_lower == "whos there" || user_text_lower == "who is there" || user_text_lower == "is there anyone there" || user_text_lower == "anyone there")
 	{
-	  cv::Mat frame = capture_webcam_frame();
-	  const char* faces_desc = describe_faces_in_frame(frame);
-	  printf("%d\n", faces_desc);
-	  auto_update_memory(user_input, faces_desc);
+	  frame = capture_webcam_frame();
+	  const char* faces_desc = describe_faces_in_frame();
+
+	  json response = {
+	    {"dialogue", faces_desc ? faces_desc : "I can't identify anyone, genius."}
+	  };
+
+	  std::string response_text = response.dump(); // wait brb response is taking a massive fucking dump
+
+	  std::cout << response_text << '\n';
+
+	  auto_update_memory(user_input.c_str(), response_text.c_str());
+
+	  return 0;
 	}
-	else if (user_input == "Objects?" || "look!" || "Look!" || "Look there" || "Look over there")
+	else if (user_text_lower == "objects" || user_text_lower == "look" || user_text_lower == "look there" || user_text_lower == "look over there")
 	{
-	  cv::Mat frame = capture_webcam_frame();
-	  const char* faces_description = describe_faces_in_frame(frame);
-	  std::string obj_desc = detect_objects_from_frame(frame);
-	  json response = faces_desc, "I also see ", obj_desc;
-	  auto_update_memory(user_input, response);
+	  frame = capture_webcam_frame();
+	  const char* faces_description = describe_faces_in_frame();
+	  std::string obj_desc = detect_objects_from_frame();
+
+	  std::string dialogue1 = faces_description ? faces_description : "I don't see.. anyone?";
+	  std::string dialogue2 = std::string(" I also see ") + (obj_desc.empty() ? "nothing unusual." : obj_desc);
+	  std::string dialogue = dialogue1 + dialogue2;
+
+          json response = {
+	    {"dialogue", dialogue}
+	  };
+
+	  std::string response_text = response.dump();
+
+	  std::cout << response_text << '\n';
+	  
+	  auto_update_memory(user_input.c_str(), response_text.c_str());
+	  return 0;
 	}
 	else
 	{
-	  std::string response = get_chat_response(user_input);
+	  frame = capture_webcam_frame();
+	  std::string response = get_chat_response(user_input.c_str());
 
 	  if (response.empty())
 	  {
-	    continue;
+	    std::cerr << "[WDSYS BOT] error: AI respn empty\n";
+	    return 1;
 	  }
 
-	  HandleBotResponse(response, moteus_manager);
+	  json parsed_response;
 
-	  auto_update_memory(user_input.c_str(), response.c_str());
+	  try
+	  {
+	    parsed_response = json::parse(response);
+	  }
+	  catch (const json::parse_error& e)
+	  {
+	    std::cerr << "[WDSYS BOT] error: bad JSON respn: " << e.what() << '\n';
+	    return 1;
+	  }
+
+	  if (!parsed_response.is_object())
+	  {
+	    std::cerr << "[WDSYS BOT] error: AI respn not JSON-obj\n";
+	    return 1;
+	  }
+
+	  if (!parsed_response.contains("dialogue") || !parsed_response["dialogue"].is_string())
+	  {
+	    std::cerr << "[WDSYS BOT] error: missing or bad dialogue-field\n";
+	    return 1;
+	  }
+
+	  if (parsed_response.contains("actions") && !parsed_response["actions"].is_array())
+	  {
+	    std::cerr << "[WDSYS BOT] error: actions not array\n";
+	    return 1;
+	  }
+
+	  if (!HandleBotResponse(response, moteus_manager))
+	  {
+	    std::cerr << "[WDSYS BOT] error: AIrespn handle fail\n";
+	    return 1;
+	  }
+
+	  std::string response_text = parsed_response.dump();
+
+	  auto_update_memory(user_input.c_str(), parsed_response["dialogue"].get<std::string>().c_str());
+
+	  return 0;
 	}
 }
 
 int main(void)
 {
+  try
+  {
+    config = configread();
+
+    WAKE_WORDS = config.value("wake_words", std::vector<std::string>{});
+
+    WAKE_PREFIXES = config.value("wake_prefixes", std::vector<std::string>{"", "ok", "hay ", "hey "});
+
+    USER_NAME = config.at("user_name").get<std::string>();
+  }
+  catch (const std::exception& e)
+  {
+    std::cerr << "[WDSYS BOT] error: config: " << e.what() << '\n';
+    return 1;
+  }
+
+  if (!initialize_face_models())
+  {
+    std::cerr << "[WDSYS BOT] Face recog unavail\n";
+  }
+  else
+  {
+    load_known_faces();
+  }
   MoteusManager moteus_manager;
 
   if (!moteus_manager.Initialize())
@@ -991,9 +1241,13 @@ int main(void)
   
   bool loop = true;
 
-  while (loop == true)
+  while (loop)
   {
-    BTMN();
+    if (BTMN(moteus_manager) != 0)
+    {
+      std::cerr << "[WDSYS BOT] error: BTMN-cycle fail\n";
+      break;
+    }
   }
 
   moteus_manager.Shutdown();

@@ -13,6 +13,7 @@
 #include <string>
 #include <mutex>
 #include <cstdint>
+#include <stdexcept>
 
 namespace moteus = mjbots::moteus;
 
@@ -35,6 +36,7 @@ struct MoteusManager::Impl
   std::unordered_map<int, std::shared_ptr<moteus::Controller>> controllers;
   std::shared_ptr<VerificationState> verification_state = std::make_shared<VerificationState>();
   mutable std::mutex mutex;
+  std::mutex lifecycle_mutex;
 };
 
 MoteusManager::MoteusManager()
@@ -46,37 +48,56 @@ MoteusManager::~MoteusManager() = default;
 
 bool MoteusManager::Initialize(const std::string& config_path)
 {
-  if (impl->transport)
+
+  std::lock_guard<std::mutex> lifecycle_lock(impl->lifecycle_mutex);
+  
   {
-    std::cerr << "[WDSYS MOTEUSMANAGER] alr init\n";
-    return true;
-  }
+    std::lock_guard<std::mutex> lock(impl->mutex);
 
-  std::cout << "[WDSYS MOTEUSMANAGER] initfunc\n";
-
-  try
-  {
-    impl->transport = moteus::Controller::MakeSingletonTransport({});
-
-    if (!impl->transport)
+    if (impl->transport)
     {
-      std::cerr << "[WDSYS MOTEUSMANAGER] error: transport cret fail\n";
+      std::cerr << "[WDSYS MOTEUS] alr init\n";
+      return true;
+    }
+
+    std::cout << "[WDSYS MOTEUS] initfunc\n";
+
+    try
+    {
+      impl->transport = moteus::Controller::MakeSingletonTransport({});
+
+      if (!impl->transport)
+      {
+	std::cerr << "[WDSYS MOTEUS] error: transport cret fail\n";
+	return false;
+      }
+    }
+    catch (const std::exception& e)
+    {
+      std::cerr << "[WDSYS MOTEUS] error init: " << e.what() << '\n';
       return false;
     }
   }
-  catch (const std::exception& e)
-  {
-    std::cerr << "[WDSYS MOTEUSMANAGER] error init: " << e.what() << '\n';
 
-    return false;
-  }
-
-  std::cout << "[WDSYS MOTEUSMANAGER] Transport created\n";
+  std::cout << "[WDSYS MOTEUS] Transport created\n";
 
   if (!LoadControllerConfig(config_path))
   {
     std::cerr << "[WDSYS MOTEUS] error: controller-config fail\n";
-    Shutdown();
+
+    // replicate a mini version of shutdown to prevent a deadlock
+    {
+      std::lock_guard<std::mutex> lock(impl->mutex);
+
+      impl->controllers.clear();
+      impl->transport.reset();
+
+      std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
+
+      impl->verification_state->communication_verified.clear();
+      impl->verification_state->generations.clear();
+    }
+    
     return false;
   }
 
@@ -180,33 +201,47 @@ bool MoteusManager::LoadControllerConfig(const std::string& config_path)
 
 void MoteusManager::Shutdown()
 {
-    if (!impl->transport)
-    {
-        return;
-    }
+  std::lock_guard<std::mutex> lifecycle_lock(impl->lifecycle_mutex);
+  std::lock_guard<std::mutex> lock(impl->mutex);
 
-    std::cout << "[WDSYS MOTEUSMANAGER] Shutting down...\n";
+  if (!impl->transport && impl->controllers.empty() && impl->verification_state->communication.empty() && impl->verification_state->generations.empty())
+  {
+    return;
+  }
 
-    impl->controllers.clear();
-    impl->transport.reset();
-    impl->communication_verified.clear();
+  std::cout << "[WDSYS MOTEUS] Shutting down\n";
 
-    std::cout << "[WDSYS MOTEUSMANAGER] Shutdown complete\n";
+  impl->controllers.clear();
+  impl->transport.reset();
+
+  {
+    std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
+
+    impl->verification_state->communication_verified.clear();
+    impl->verification_state->generations.clear();
+  }
+
+  std::cout << "[WDSYS MOTEUS] Shutdown complete\n";
 }
 
 bool MoteusManager::IsInitialized() const
 {
-    return static_cast<bool>(impl->transport);
+  std::lock_guard<std::mutex> lock(impl->mutex);
+  return static_cast<bool>(impl->transport);
 }
 
 bool MoteusManager::HasController(int can_id) const
 {
-    return impl->controllers.find(can_id) != impl->controllers.end();
+  std::lock_guard<std::mutex> lock(impl->mutex);
+
+  auto it = impl->controllers.find(can_id);
+  return it != impl->controllers.end() && it->second != nullptr;
 }
 
 std::size_t MoteusManager::ControllerCount() const
 {
-    return impl->controllers.size();
+  std::lock_guard<std::mutex> lock(impl->mutex);
+  return impl->controllers.size();
 }
 
 std::vector<ControllerStatus> MoteusManager::GetControllerStatus() const
@@ -222,9 +257,9 @@ std::vector<ControllerStatus> MoteusManager::GetControllerStatus() const
   {
     auto it = impl->verification_state->communication_verified.find(can_id);
 
-    const bool verified = it != impl->verification_state->communication_verified.end() && it->second;
+    const bool verified = controller != nullptr && it != impl->verification_state->communication_verified.end() && it->second;
 
-    status.push_back({can_id, controller != nullptr, communication_verified});
+    status.push_back({can_id, controller != nullptr, verified});
   }
 
   return status;
@@ -266,22 +301,54 @@ bool MoteusManager::RegisterController(int can_id)
 
     auto controller = std::make_shared<moteus::Controller>(options);
 
-    impl->controllers.emplace(can_id, std::move(controller));
+    std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
 
+    auto& state = *impl->verification_state;
+
+    state.communication_verified.emplace(can_id, false);
+
+    bool verification_inserted = false;
+    bool generation_inserted = false;
+
+    try
     {
-      std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
-
-      impl->verification_state->communication_verified[can_id] = false;
-
+      verification_inserted = state.communication_verified.emplace(can_id, false).second;
+      if (!verification_inserted)
       {
-	std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
-
-	auto& state = *impl->verification_state;
-
-	state.communication_verified[can_id] = false;
-	state.generations[can_id] = state.next_generation++;
+	throw std::runtime_error("verif state already exists");
       }
+
+	generation_inserted = state.generations.emplace(can_id, state.next_generation).second;
+	if (!generation_inserted)
+	{
+	  throw std::runtime_error("gen already exists");
+	}
+
+	auto result = impl->controllers.emplace(can_id, std::move(controller));
+
+	if (!result.second)
+	{
+	  throw std::runtime_error("controller already exists");
+	}
+
+	++state.next_generation;
     }
+    catch (const std::exception& e)
+    {
+      if (verification_inserted)
+      {
+	state.communication_verified.erase(can_id);
+      }
+
+      if (generation_inserted)
+      {
+	state.generation.erase(can_id);
+      }
+
+      std::cout << "[WDSYS MOTEUS] controller-alloc fail: " << e.what() << '\n';
+      return false;
+    }
+	
   }
   catch (const std::exception& e)
   {
@@ -295,6 +362,13 @@ bool MoteusManager::RegisterController(int can_id)
 
 bool MoteusManager::UnregisterController(int can_id)
 {
+
+  if (can_id < 1 || can_id > 127)
+  {
+    std::cerr << "[WDSYS MOTEUS] error: bad can_id\n";
+    return false;
+  }
+  
   std::lock_guard<std::mutex> lock(impl->mutex);
 
   auto it = impl->controllers.find(can_id);
@@ -310,6 +384,7 @@ bool MoteusManager::UnregisterController(int can_id)
   {
     std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
     impl->verification_state->communication_verified.erase(can_id);
+    impl->verification_state->generations.erase(can_id);
   }
 
   std::cout << "[WDSYS MOTEUS] Unregistered controller " << can_id << '\n';
@@ -319,10 +394,14 @@ bool MoteusManager::UnregisterController(int can_id)
 bool MoteusManager::SubmitActions(const std::vector<MotorAction>& actions)
 {
     // check init
-    if (!IsInitialized())
     {
-        std::cerr << "[WDSYS MOTEUS] error: noinit\n";
-        return false;
+      std::lock_guard<std::mutex> lock(impl->mutex);
+
+      if (!impl->transport)
+      {
+	std::cerr << "[WDSYS MOTEUS] error: noinit\n";
+	return false;
+      }
     }
 
     // remove empty batches
@@ -401,8 +480,15 @@ bool MoteusManager::SubmitActions(const std::vector<MotorAction>& actions)
 
 bool MoteusManager::VerifyControllerCommunication(int can_id)
 {
+  if (can_id < 1 || can_id > 127)
+  {
+    std::cerr << "[WDSYS MOTEUS] error: bad can_id\n";
+    return false;
+  }
   std::shared_ptr<moteus::Controller> controller;
   auto state = impl->verification_state;
+
+  std::uint64_t generation = 0;
 
   {
     std::lock_guard<std::mutex> lock(impl->mutex);
@@ -416,32 +502,64 @@ bool MoteusManager::VerifyControllerCommunication(int can_id)
     }
 
     controller = it->second;
+
+    std::lock_guard<std::mutex> state_lock(state->mutex);
+
+    auto generation_it = state->generations.find(can_id);
+
+    if (generation_it == state->generations.end())
+    {
+      std::cerr << "[WDSYS MOTEUS] error: controller-gen missing\n";
+      return false;
+    }
+
+    generation = generation_it->second;
+    
+    state->communication_verified[can_id] = false;
   }
 
+  try
   {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    state->verified[can_id] = false;
-  }
+    auto result = std::make_shared<moteus::Controller::Result>();
+    controller->AsyncQuery(result.get(), [result, controller, state, can_id, generation](int error) {
+      std::lock_guard<std::mutex> lock(state->mutex);
 
-  auto result = std::make_shared<moteus::Controller::Result>();
+      auto it = state->generations.find(can_id);
 
-  controller->AsyncQuery(result.get(), [result, controller, state, can_id](int error) {
-      const bool verified = (error == 0);
-
+      if (it == state->generations.end() || it->second != generation)
       {
-	std::lock_guard<std::mutex> lock(state->mutex);
-	state->verified[can_id] = verified;
+	return;
       }
 
-      if (verified)
+      state->communication_verified[can_id] = (error == 0);
+
+      if (error == 0)
       {
 	std::cout << "[WDSYS MOTEUS] Controller " << can_id << " communication verified\n";
       }
       else
       {
-	std::cerr << "[WDSYS MOTEUS] error: controller" << can_id << " verif-fail: " << error << '\n';
+	std::cerr << "[WDSYS MOTEUS] Controller " << can_id << " verif-fail: " << error << '\n';
       }
-  });
+    });
+  }
+  catch (const std::exception& e)
+  {
+    std::cerr << "[WDSYS MOTEUS] error: querysubmiss fail: " << e.what() << '\n';
+
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+
+      auto it = state->generations.find(can_id);
+
+      if (it != state->generations.end() && it->second == generation)
+      {
+	state->communication_verified[can_id] = false;
+      }
+    }
+    return false;
+  }
 
   return true;
 }
+
