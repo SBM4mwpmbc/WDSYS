@@ -40,6 +40,9 @@
 #include <iomanip>
 #include <sstream>
 #include <dlib/dnn.h>
+#include <dlib/opencv.h>
+#include <map>
+#include <limits>
 
 // some namespaces and some global vars
 
@@ -386,51 +389,104 @@ std::string transcribe_audio(whisper_context* ctx, const std::vector<float>& aud
 
 // load faces that are known
 
-bool load_known_faces(const std::string& folder = "/WDSYS/gui/face/assets/default")
+bool load_known_faces(const std::string& folder = "/WDSYS/gui/face/assets/facemodels")
 {
-    if (!fs::exists(folder))
-    {
-        fs::create_directories(folder);
+  if (!face_models_initialized)
+  {
+    std::cerr << "[WDSYS BOT] error: face-models noinit\n";
+    return false;
+  }
 
-        std::cout << "Created '" << folder << "' folder. Place your known face images inside (e.g., " << USER_NAME << ".jpg).\n";
+  if (!fs::exists(folder))
+  {
+    fs::create_directories(folder);
+    std::cout << "[WDSYS BOT] created face dir: " << folder << '\n';
+    return true;
+  }
+
+  known_face_encondings.clear();
+  known_face_names.clear();
+
+  for (const auto& entry : fs::directory_iterator(folder))
+  {
+    if (!entry.is_regular_file())
+    {
+      continue;
     }
 
-    for (const auto& entry : fs::directory_iterator(folder))
+    // turn img extensions to lowercase
+
+    std::string extension = entry.path().extension().string();
+
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) {
+	return static_cast<char>(std::tolower(c));
+    });
+
+    if (extension != ".jpg" && extension != ".jpeg" && extension != ".png")
     {
-        if (!entry.is_regular_file())
-        {
-            continue;
-        }
-
-        std::string file_name = entry.path().filename().string();
-        std::string extension = entry.path().extension().string();
-
-        // convert extension to lowercase
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return std::tolower(c); });
-
-        if (extension != ".jpg" && extension != ".jpeg" && extension != ".png")
-        {
-            continue;
-        }
-
-        std::string name = entry.path().stem().string();
-
-        try
-        {
-            cv::Mat face_img = cv::imread(entry.path().string());
-
-            if (face_img.empty())
-            {
-                std::cerr << "LOADING FILE ERROR: " << file_name << "\n";
-                continue;
-            }
-        }
-        catch (const std::exception& e)
-        {
-            std::cerr << "PRCSS ERROR: " << file_name << ": " << e.what() << "\n";
-        }
+      std::cerr << "[WDSYS BOT] face must be jpg, jpeg, or png!\n";
+      return false;
     }
 
+    const std::string name = entry.path().stem().string();
+
+    try
+    {
+      cv::Mat image = cv::imread(entry.path().string());
+
+      if (image.empty())
+      {
+	std::cerr << "[WDSYS BOT] error: load fail: " << entry.path() << '\n';
+      }
+
+	cv::Mat rgb_image;
+	cv::cvtColor(image, rgb_image, cv::COLOR_BGR2RGB);
+
+	dlib::cv_image<dlib::rgb_pixel> dlib_image(rgb_image);
+
+	const auto faces = face_detector(dlib_image);
+
+	if (faces.empty())
+	{
+	  std::cerr << "[WDSYS BOT] error: no-face: " << name << '\n';
+	  return false;
+	}
+
+	// select largest detected face
+	const auto largest_face = *std::max_element(faces.begin(), faces.end(), [](const dlib::rectangle& a, const dlib::rectangle& b) {
+	    return a.area() < b.area();
+	});
+
+	dlib::full_object_detection landmarks = shape_predictor(dlib_image, largest_face);
+
+	dlib::matrix<dlib::rgb_pixel> face_chip;
+
+	dlib::extract_image_chip(dlib_image, dlib::get_face_chip_details(landmarks, 150, 0.25), face_chip);
+
+	std::vector<dlib::matrix<dlib::rgb_pixel>> face_chips;
+	face_chips.push_back(face_chip);
+
+	const auto descriptors = face_rec_model(face_chips);
+
+	if (descriptors.empty())
+	{
+	  std::cerr << "[WDSYS BOT] error: face descriptors empty\n";
+	  return false;
+	}
+
+	known_face_encodings.push_back(descriptors[0]);
+	known_face_names.push_back(name);
+
+	std::cout << "[WDSYS BOT] Loaded known face: " << name << '\n';
+      }
+      catch (const std::exception& e)
+      {
+	std::cerr << "[WDSYS BOT] error loading face: " << name << ": " << e.what() << '\n';
+	return false;
+      }
+    }
+
+    std::cout << "[WDSYS BOT] Loaded known face(s) " << known_face_encodings.size() << '\n';
     return true;
 }
 
@@ -799,65 +855,124 @@ std::string describe_faces_in_frame()
     return "I can't see anything.";
   }
 
-  cv::Mat rgb_frame;
-  cv::cvtColor(frame, rgb_frame, cv::COLOR_BGR2RGB);
-  std::vector<dlib::matrix<float, 0, 1>> face_encodings;
-
-  if (!face_encoding)
+  if (!face_models_initialized)
   {
-    return "No faces detected.";
+    return "Face recognition is unavailable";
   }
 
-  std::vector summary = {};
-
-  for (const auto& face_encoding : face_encodings)
+  if (known_face_encodings.size() != known_face_names.size())
   {
-    bool face_matched = false;
+    return "Known face database is invalid";
+  }
 
-    for (const auto& known_encoding : known_face_encodings)
+  current_speaker = "Unknown";
+
+  try
+  {
+    cv::Mat rgb_frame;
+    cv::cvtColor(frame, rgb_frame, cv::COLOR_BGR2RGB);
+
+    dlib::cv_image<dlib::rgb_pixel> dlib_frame(rgb_frame);
+
+    // detect faces
+    const auto detections = face_detector(dlib_frame);
+
+    if (detections.empty())
     {
-      double distance = dlib::length(known_encoding - face_encoding);
+      return "No faces detected";
+    }
 
-      if (distance <= 0.45)
+    // extract facial chips shithead!
+    std::vector<dlib::matrix<dlib::rgb_pixel>> face_chips;
+    face_chips.reserve(detections.size());
+
+    for (const auto& detection : detections)
+    {
+      auto landmarks = shape_predictor(dlib_frame, detection);
+
+      dlib::matrix<dlib::rgb_pixel> face_chip;
+
+      dlib::extract_image_chip(dlib_frame, dlib::get_face_chip_details(landmarks, 150, 0.25), face_chip);
+
+      face_chips.push_back(std::move(face_chip));
+    }
+
+    // generate descriptors for all detected faces
+    const auto detected_encodings = face_rec_model(face_chips);
+
+    if (detected_encodings.empty())
+    {
+      return "No face descriptors generated";
+    }
+
+    std::map<std::string, std::size_t> summary;
+
+    // match each detected face against encoding database
+    for (const auto& encoding : detected_encodings)
+    {
+      double best_distance = std::numeric_limits<double>::max();
+      std::size_t best_index = 0;
+      bool matched = false;
+
+      for (std::size_t i = 0; i < known_face_encodings.size(); ++i)
       {
-	face_matched = true;
-	break;
+	const double distance = dlib::length(known_face_encodings[i] - encodings);
+	if (distance < best_distance)
+	{
+	  best_distance = distance;
+	  best_index = i;
+	}
+      }
+
+      if (!known_face_encodings.empty() && best_distance <= 0.45)
+      {
+	matched = true;
+      }
+
+      if (matched)
+      {
+	const std::string& name = known_face_names[best_index];
+
+	++summary[name];
+
+	if (name == USER_NAME)
+	{
+	  current_speaker = USER_NAME;
+	}
+      }
+      else
+      {
+	++summary["Unknown"];
       }
     }
 
-    if (face_matched)
+    // build final desc
+    std::string result = "I see ";
+    bool first = true;
+
+    for (const auto& [name, count] : summary)
     {
-      const char* name = known_face_names[matches.index(True)];
-      summary[name] = summary.get(name, 0)++;
-      if (name == USER_NAME)
+      if (!first)
       {
-		current_speaker = USER_NAME;
+	result += ", ";
       }
+
+      if (count > 1)
+      {
+	result += std::to_string(count) + " ";
+      }
+
+      result += name;
+      first = false;
     }
-    else
-    {
-      summary["Unknown"] = summary.get("Unknown", 0) + 1;
-    }
+
+    return result ".";
   }
-
-  std::string result = "I see ";
-
-  bool first = true;
-
-  for (const auto& [name, count] : summary)
+  catch (const std::exception& e)
   {
-    if (!first)
-    {
-      result += ", ";
-    }
-
-    result += (count > 1) ? std::to_string(count) + " " + name : name;
-
-    first = false;
+    std::cerr << "[WDSYS BOT] error: face_recog fail: " << e.what() << '\n';
+    return "Face recognition encountered an error.";
   }
-
-  return result + ".";
-  // this func had so many for loops, i wish i could never do it again
 }
 
 const char* recognize_face_greeting()
