@@ -92,7 +92,7 @@ std::string current_timestamp()
 
 whisper_context_params ctx_params = whisper_context_default_params();
 
-whisper_context* ctx = whisper_init_from_file_with_params("C:\\WDSYS\\api_sys\\char_mind\\whisper\\ggml-base.en.bin", ctx_params);
+whisper_context* ctx = whisper_init_from_file_with_params("\WDSYS\api_sys\char_mind\whisper\ggml-base.en.bin", ctx_params);
 
 struct ParsedResponse
 {
@@ -232,6 +232,50 @@ bool HandleBotResponse(const std::string& response, MoteusManager& moteus_manage
   return true;
 }
 
+void ReportMotorControllerStatus(const MoteusManager& manager)
+{
+  const auto controllers = manager.GetControllerStatus();
+
+  if (controllers.empty())
+  {
+    std::cout << "[WDSYS BOT] no motor-controllers reg\n";
+    return;
+  }
+
+  std::cout << "[WDSYS BOT] Motor controller status:\n";
+
+  for (const auto& controller : controllers)
+  {
+    std::cout << "CAN ID: " << controller.can_id << " | Registered: " << (controller.registered ? "YES" : "NO") << " | Communication verified: " << (controller.communication_verified ? "YES" : "NO") << '\n';
+  }
+}
+
+void RequestMotorControllerVerification(MoteusManager& manager)
+{
+  const auto controllers = manager.GetControllerStatus();
+
+  if (controllers.empty())
+  {
+    std::cout << "[WDSYS BOT] No controllers avaialble for verification\n";
+    return;
+  }
+
+  for (const auto& controller : controllers)
+  {
+    if (!controller.registered)
+    {
+      continue;
+    }
+
+    std::cout << "[WDSYS BOT] Requesting communication verification for CAN ID " << controller.can_id << "..\n";
+
+    if (!manager.VerifyControllerCommunication(controller.can_id))
+    {
+      std::cerr << "[WDSYS BOT] error: submit-verification-request fail for CAN ID " << controller.can_id << '\n';
+    }
+  }
+}
+
 // load configs
 
 json configread(void)
@@ -305,7 +349,7 @@ std::string current_speaker = "Unknown";
 std::vector<std::string> temp_memory_cache;
 dlib::frontal_face_detector face_detector = dlib::get_frontal_face_detector();
 dlib::shape_predictor shape_predictor;
-dlib::anet_type face_rec_model;
+dlib_face_model::anet_type face_rec_model;
 bool face_models_initialized = false;
 
 json config;
@@ -404,7 +448,7 @@ bool load_known_faces(const std::string& folder = "/WDSYS/gui/face/assets/facemo
     return true;
   }
 
-  known_face_encondings.clear();
+  known_face_encodings.clear();
   known_face_names.clear();
 
   for (const auto& entry : fs::directory_iterator(folder))
@@ -916,7 +960,7 @@ std::string describe_faces_in_frame()
 
       for (std::size_t i = 0; i < known_face_encodings.size(); ++i)
       {
-	const double distance = dlib::length(known_face_encodings[i] - encodings);
+	const double distance = dlib::length(known_face_encoding[i] - encoding);
 	if (distance < best_distance)
 	{
 	  best_distance = distance;
@@ -966,7 +1010,7 @@ std::string describe_faces_in_frame()
       first = false;
     }
 
-    return result ".";
+    return result + ".";
   }
   catch (const std::exception& e)
   {
@@ -978,52 +1022,107 @@ std::string describe_faces_in_frame()
 const char* recognize_face_greeting()
 {
   frame = capture_webcam_frame();
+
   if (frame.empty())
   {
-    return "CAMERA ERR";
+    return "[WDSYS BOT] error: frame empty";
   }
 
-  cv::Mat rgb_frame;
-  cv::cvtColor(frame, rgb_frame, cv::COLOR_BGR2RGB);
-
-  std::vector<dlib::matrix<float, 0, 1>> face_encodings;
-
-  for (const auto& face : face_rectangles)
+  if (!face_models_initialized)
   {
-    auto shape = shape_predictor(rgb_frame, face);
-    auto face_chip = dlib::extract_image_chip(rgb_frame, dlib::get_face_chip_details(shape));
-    face_encodings.push_back(face_rec_model.compute_face_descriptor(face_chip));
+    return "[WDSYS BOT] error: face model fail";
   }
 
-  if (!face_encodings)
+  if (known_face_encodings.size() != known_face_names.size())
   {
-    return "I don't see anyone in particular";
+    return "[WDSYS BOT] error: face-database fail";
   }
 
-  std::vector<bool> matches;
+  current_speaker = "Unknown";
 
-  for (const auto& known_encoding : known_face_encodings)
+  try
   {
-    double distance = dlib::length(known_encoding - face_encoding);
+    cv::Mat rgb_frame;
+    cv::cvtColor(frame, rgb_frame, cv::COLOR_BGR2RGB);
 
-    matches.push_back(distance <= 0.45);
+    dlib::cv_image<dlib::rgb_pixel> dlib_frame(rgb_frame);
 
-    if (std::find(matches.begin(), matches.end(), true) != matches.end())
+    // detect faces in cam frame
+    const auto face_rectangles = face_detector(dlib_frame);
+
+    if (face_rectangles.empty())
     {
-      std::vector<std::string> name = known_face_names[matches.index(True)];
+      return "I don't see anyone in particular.";
+    }
 
-      if (name == USER_NAME)
+    // generate normalized face chips
+    std::vector<dlib::matrix<dlib::rgb_pixel>> face_chips;
+    face_chips.reserve(face_rectangles.size());
+
+    for (const auto& face : face_rectangles)
+    {
+      auto shape = shape_predictor(dlib_frame, face);
+
+      dlib::matrix<dlib::rgb_pixel> face_chip;
+
+      dlib::extract_image_chip(dlib_frame, dlib::get_face_chip_details(shape, 150, 0.25), face_chip);
+
+      face_chips.push_back(std::move(face_chip));
+    }
+
+    // generate face desc
+    const auto face_encodings = face_rec_model(face_chips);
+
+    if (face_encodings.empty())
+    {
+      return "I don't see anyone in particular.";
+    }
+
+    // find closest registered face
+    double best_distance = std::numeric_limits<double>::max();
+    std::size_t best_index = 0;
+    bool matched = false;
+
+    for (const auto& face_encoding : face_encodings)
+    {
+      for (std::size_t i = 0; i < known_face_encodings.size(); ++i)
       {
-		std::string current_speaker = USER_NAME;
+	const double distance = dlib::length(known_face_encodings[i] - face_encoding);
+
+	if (distance < best_distance)
+	{
+	  best_distance = distance;
+	  best_index = i;
+	}
+      }
+    }
+
+    if (!known_face_encodings.empty() && best_distance <= 0.45)
+    {
+      matched = true;
+    }
+
+    if (matched)
+    {
+      current_speaker = known_face_names[best_index];
+
+      if (current_speaker == USER_NAME)
+      {
+	return "Hey! Good to see you again!";
       }
 
-      return "Hey.. or whatever..";
+      return "Hello there, or something.";
     }
+
+    return "Who are you.. exactly?";
   }
-
-  return "Who are you... exactly?";
+  catch (const std::exception& e)
+  {
+    std::cerr << "[WDSYS BOT] error: greeting fail: " << e.what() << '\n';
+    return "FACE RECOG ERROR";
+  }
 }
-
+  
 double similarity_ratio(const std::string& a, const std::string& b)
 {
   if (a.empty() && b.empty())
@@ -1159,7 +1258,7 @@ int BTMN(MoteusManager& moteus_manager)
 	  current_speaker = USER_NAME;
 	}
 
-	printf("%s\n", recognize_face_greeting().c_str());
+	std::cout << recognize_face_greeting() << '\n';
       }
 
     }
@@ -1230,7 +1329,7 @@ int BTMN(MoteusManager& moteus_manager)
 	else if (user_text_lower == "who do you see" || user_text_lower == "whos there" || user_text_lower == "who is there" || user_text_lower == "is there anyone there" || user_text_lower == "anyone there")
 	{
 	  frame = capture_webcam_frame();
-	  const char* faces_desc = describe_faces_in_frame();
+	  std::string faces_desc = describe_faces_in_frame();
 
 	  json response = {
 	    {"dialogue", faces_desc ? faces_desc : "I can't identify anyone, genius."}
@@ -1247,7 +1346,7 @@ int BTMN(MoteusManager& moteus_manager)
 	else if (user_text_lower == "objects" || user_text_lower == "look" || user_text_lower == "look there" || user_text_lower == "look over there")
 	{
 	  frame = capture_webcam_frame();
-	  const char* faces_description = describe_faces_in_frame();
+	  std::string faces_description = describe_faces_in_frame();
 	  std::string obj_desc = detect_objects_from_frame();
 
 	  std::string dialogue1 = faces_description ? faces_description : "I don't see.. anyone?";
@@ -1353,6 +1452,9 @@ int main(void)
     std::cerr << "[WDSYS BOT] error: moteus-init fail\n";
     return 1;
   }
+
+  ReportMotorControllerStatus(moteus_manager);
+  RequestMotorControllerVerification(moteus_manager);
   
   bool loop = true;
 

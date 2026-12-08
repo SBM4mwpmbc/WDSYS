@@ -204,7 +204,7 @@ void MoteusManager::Shutdown()
   std::lock_guard<std::mutex> lifecycle_lock(impl->lifecycle_mutex);
   std::lock_guard<std::mutex> lock(impl->mutex);
 
-  if (!impl->transport && impl->controllers.empty() && impl->verification_state->communication.empty() && impl->verification_state->generations.empty())
+  if (!impl->transport && impl->controllers.empty() && impl->verification_state->communication_verified.empty() && impl->verification_state->generations.empty())
   {
     return;
   }
@@ -305,8 +305,6 @@ bool MoteusManager::RegisterController(int can_id)
 
     auto& state = *impl->verification_state;
 
-    state.communication_verified.emplace(can_id, false);
-
     bool verification_inserted = false;
     bool generation_inserted = false;
 
@@ -342,7 +340,7 @@ bool MoteusManager::RegisterController(int can_id)
 
       if (generation_inserted)
       {
-	state.generation.erase(can_id);
+	state.generations.erase(can_id);
       }
 
       std::cout << "[WDSYS MOTEUS] controller-alloc fail: " << e.what() << '\n';
