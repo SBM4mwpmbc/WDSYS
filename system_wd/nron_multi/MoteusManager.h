@@ -32,11 +32,19 @@ struct MotorAction
   std::optional<double> duration_seconds;
 };
 
+enum class CommunicationState
+{
+  NotChecked,
+  Pending,
+  Verified,
+  Failed
+};
+
 struct ControllerStatus
 {
   int can_id;
   bool registered;
-  bool communication_verified;
+  CommunicationState communication_state;
 };
 
 class MoteusManager
@@ -67,5 +75,7 @@ public:
 private:
   struct Impl;
   std::unique_ptr<Impl> impl;
+  bool LoadControllerConfigInternal(const std::string& config_path);
+  bool UnregisterControllerInternal(int can_id);
 };
  

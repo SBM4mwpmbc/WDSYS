@@ -14,6 +14,7 @@
 #include <mutex>
 #include <cstdint>
 #include <stdexcept>
+#include <limits>
 
 namespace moteus = mjbots::moteus;
 
@@ -26,7 +27,7 @@ struct MoteusManager::Impl
   struct VerificationState
   {
     std::mutex mutex;
-    std::unordered_map<int, bool> communication_verified;
+    std::unordered_map<int, CommunicationState> communication_states;
     std::unordered_map<int, std::uint64_t> generations;
 
     std::uint64_t next_generation = 1;
@@ -35,6 +36,7 @@ struct MoteusManager::Impl
   std::shared_ptr<moteus::Transport> transport;
   std::unordered_map<int, std::shared_ptr<moteus::Controller>> controllers;
   std::shared_ptr<VerificationState> verification_state = std::make_shared<VerificationState>();
+  bool RegisterControllerInternal(int can_id);
   mutable std::mutex mutex;
   std::mutex lifecycle_mutex;
 };
@@ -81,7 +83,7 @@ bool MoteusManager::Initialize(const std::string& config_path)
 
   std::cout << "[WDSYS MOTEUS] Transport created\n";
 
-  if (!LoadControllerConfig(config_path))
+  if (!LoadControllerConfigInternal(config_path))
   {
     std::cerr << "[WDSYS MOTEUS] error: controller-config fail\n";
 
@@ -94,7 +96,7 @@ bool MoteusManager::Initialize(const std::string& config_path)
 
       std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
 
-      impl->verification_state->communication_verified.clear();
+      impl->verification_state->communication_states.clear();
       impl->verification_state->generations.clear();
     }
     
@@ -104,8 +106,14 @@ bool MoteusManager::Initialize(const std::string& config_path)
   return true;
 }
 
-
 bool MoteusManager::LoadControllerConfig(const std::string& config_path)
+{
+  std::lock_guard<std::mutex> lifecycle_lock(impl->lifecycle_mutex);
+
+  return LoadControllerConfigInternal(config_path);
+}
+
+bool MoteusManager::LoadControllerConfigInternal(const std::string& config_path)
 {
   using json = nlohmann::json;
 
@@ -116,6 +124,8 @@ bool MoteusManager::LoadControllerConfig(const std::string& config_path)
         std::cerr << "[WDSYS MOTEUS] error: config-miss\n";
         return false;
     }
+
+    std::vector<int> registered_ids;
 
     try
     {
@@ -166,18 +176,18 @@ bool MoteusManager::LoadControllerConfig(const std::string& config_path)
             return false;
         }
 
-        // Register only after every entry has passed validation.
-        std::vector<int> registered_ids;
+        // register only after everything passed valdi
+	registered_ids.reserve(configured_ids.size());
 
         for (const int can_id : configured_ids)
         {
-            if (!RegisterController(can_id))
+            if (!impl->RegisterControllerInternal(can_id))
             {
                 std::cerr << "[WDSYS MOTEUS] error: reg-fail, rollback\n";
 
                 for (const int registered_id : registered_ids)
                 {
-                    UnregisterController(registered_id);
+                    UnregisterControllerInternal(registered_id);
                 }
 
                 return false;
@@ -192,9 +202,14 @@ bool MoteusManager::LoadControllerConfig(const std::string& config_path)
     }
     catch (const std::exception& e)
     {
-        std::cerr << "[WDSYS MOTEUS] error: config prse fail: " << e.what() << '\n';
+      for (const int registered_id : registered_ids)
+      {
+	UnregisterControllerInternal(registered_id);
+      }
+      
+      std::cerr << "[WDSYS MOTEUS] error: config prse fail: " << e.what() << '\n';
 
-        return false;
+      return false;
     }
 }
 
@@ -203,8 +218,9 @@ void MoteusManager::Shutdown()
 {
   std::lock_guard<std::mutex> lifecycle_lock(impl->lifecycle_mutex);
   std::lock_guard<std::mutex> lock(impl->mutex);
+  std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
 
-  if (!impl->transport && impl->controllers.empty() && impl->verification_state->communication_verified.empty() && impl->verification_state->generations.empty())
+  if (!impl->transport && impl->controllers.empty() && impl->verification_state->communication_states.empty() && impl->verification_state->generations.empty())
   {
     return;
   }
@@ -215,9 +231,7 @@ void MoteusManager::Shutdown()
   impl->transport.reset();
 
   {
-    std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
-
-    impl->verification_state->communication_verified.clear();
+    impl->verification_state->communication_states.clear();
     impl->verification_state->generations.clear();
   }
 
@@ -255,11 +269,11 @@ std::vector<ControllerStatus> MoteusManager::GetControllerStatus() const
 
   for (const auto& [can_id, controller] : impl->controllers)
   {
-    auto it = impl->verification_state->communication_verified.find(can_id);
+    auto it = impl->verification_state->communication_states.find(can_id);
 
-    const bool verified = controller != nullptr && it != impl->verification_state->communication_verified.end() && it->second;
+    const CommunicationState communication_state = controller != nullptr && it != impl->verification_state->communication_states.end() ? it->second : CommunicationState::Failed;
 
-    status.push_back({can_id, controller != nullptr, verified});
+    status.push_back({can_id, controller != nullptr, communication_state});
   }
 
   return status;
@@ -267,27 +281,33 @@ std::vector<ControllerStatus> MoteusManager::GetControllerStatus() const
 
 bool MoteusManager::RegisterController(int can_id)
 {
-  if (can_id < 1 || can_id > 127)
+  std::lock_guard<std::mutex> lifecycle_lock(impl->lifecycle_mutex);
+  return impl->RegisterControllerInternal(can_id);
+}
+
+bool MoteusManager::Impl::RegisterControllerInternal(int can_id)
+{
+    if (can_id < 1 || can_id > 127)
   {
     std::cerr << "[WDSYS MOTEUS] error: bad can_id\n";
     return false;
   }
+    
+  std::lock_guard<std::mutex> lock(mutex);
 
-  std::lock_guard<std::mutex> lock(impl->mutex);
-
-  if (!impl->transport)
+  if (!transport)
   {
     std::cerr << "[WDSYS MOTEUS] error: noinit\n";
     return false;
   }
 
-  if (impl->controllers.find(can_id) != impl->controllers.end())
+  if (controllers.find(can_id) != controllers.end())
   {
     std::cerr << "[WDSYS MOTEUS] error: controller-reg alr\n";
     return false;
   }
 
-  if (impl->controllers.size() >= MAX_CONTROLLERS)
+  if (controllers.size() >= MAX_CONTROLLERS)
   {
     std::cerr << "[WDSYS MOTEUS] error: controller-limit reach\n";
     return false;
@@ -297,33 +317,38 @@ bool MoteusManager::RegisterController(int can_id)
   {
     moteus::Controller::Options options;
     options.id = can_id;
-    options.transport = impl->transport;
+    options.transport = transport;
 
     auto controller = std::make_shared<moteus::Controller>(options);
 
-    std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
+    std::lock_guard<std::mutex> state_lock(verification_state->mutex);
 
-    auto& state = *impl->verification_state;
+    auto& state = *verification_state;
+
+    if (state.next_generation == std::numeric_limits<std::uint64_t>::max())
+    {
+      std::cerr << "[WDSYS MOTEUS] error: gen-counter exhausted\n";
+      return false;
+    }
 
     bool verification_inserted = false;
     bool generation_inserted = false;
 
     try
     {
-      verification_inserted = state.communication_verified.emplace(can_id, false).second;
+      verification_inserted = state.communication_states.emplace(can_id, CommunicationState::NotChecked).second;
       if (!verification_inserted)
       {
-	     throw std::runtime_error("verif state already exists");
+	throw std::runtime_error("verif state already exists");
       }
 
 	generation_inserted = state.generations.emplace(can_id, state.next_generation).second;
-		
 	if (!generation_inserted)
 	{
 	  throw std::runtime_error("gen already exists");
 	}
 
-	auto result = impl->controllers.emplace(can_id, std::move(controller));
+	auto result = controllers.emplace(can_id, std::move(controller));
 
 	if (!result.second)
 	{
@@ -336,12 +361,12 @@ bool MoteusManager::RegisterController(int can_id)
     {
       if (verification_inserted)
       {
-	     state.communication_verified.erase(can_id);
+	state.communication_states.erase(can_id);
       }
 
       if (generation_inserted)
       {
-	     state.generations.erase(can_id);
+	state.generations.erase(can_id);
       }
 
       std::cout << "[WDSYS MOTEUS] controller-alloc fail: " << e.what() << '\n';
@@ -360,6 +385,13 @@ bool MoteusManager::RegisterController(int can_id)
 }
 
 bool MoteusManager::UnregisterController(int can_id)
+{
+  std::lock_guard<std::mutex> lifecycle_lock(impl->lifecycle_mutex);
+
+  return UnregisterControllerInternal(can_id);
+}
+
+bool MoteusManager::UnregisterControllerInternal(int can_id)
 {
 
   if (can_id < 1 || can_id > 127)
@@ -382,7 +414,7 @@ bool MoteusManager::UnregisterController(int can_id)
 
   {
     std::lock_guard<std::mutex> state_lock(impl->verification_state->mutex);
-    impl->verification_state->communication_verified.erase(can_id);
+    impl->verification_state->communication_states.erase(can_id);
     impl->verification_state->generations.erase(can_id);
   }
 
@@ -513,9 +545,22 @@ bool MoteusManager::VerifyControllerCommunication(int can_id)
       return false;
     }
 
+    auto communication_it = state->communication_states.find(can_id);
+
+    if (communication_it == state->communication_states.end())
+    {
+      std::cerr << "[WDSYS MOTEUS] error: communication-state missing\n";
+      return false;
+    }
+
+    if (communication_it->second == CommunicationState::Pending)
+    {
+      std::cerr << "[WDSYS MOTEUS] error: verif alr-pend\n";
+      return false;
+    }
+
     generation = generation_it->second;
-    
-    state->communication_verified[can_id] = false;
+    communication_it->second = CommunicationState::Pending;
   }
 
   try
@@ -531,7 +576,14 @@ bool MoteusManager::VerifyControllerCommunication(int can_id)
 	     return;
       }
 
-      state->communication_verified[can_id] = (error == 0);
+      auto communication_it = state->communication_states.find(can_id);
+
+      if (communication_it == state->communication_states.end())
+      {
+	return;
+      }
+
+      communication_it->second = (error == 0) ? CommunicationState::Verified : CommunicationState::Failed;
 
       if (error == 0)
       {
@@ -550,11 +602,12 @@ bool MoteusManager::VerifyControllerCommunication(int can_id)
     {
       std::lock_guard<std::mutex> lock(state->mutex);
 
-      auto it = state->generations.find(can_id);
+      auto generation_it = state->generations.find(can_id);
+      auto communication_it = state->communication_states.find(can_id);
 
-      if (it != state->generations.end() && it->second == generation)
+      if (generation_it != state->generations.end() && generation_it->second == generation && communication_it != state->communication_states.end())
       {
-	     state->communication_verified[can_id] = false;
+	communication_it->second = CommunicationState::Failed;
       }
     }
     return false;
