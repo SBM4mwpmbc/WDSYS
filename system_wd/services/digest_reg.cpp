@@ -381,14 +381,18 @@ static void remove_expired_effects(void)
 {
     std::time_t now = std::time(nullptr);
 
-    g_effects.erase(std::remove_if(g_effects.begin(), g_effects.end(), [&](const DigestEffect& effect){ return effect.expires <= now; }), g_effects.end());
+    g_effects.erase(std::remove_if(g_effects.begin(), g_effects.end(), [&](const DigestEffect& effect) { 
+        return effect.expires <= now; 
+    }), g_effects.end());
 }
 
 static void remove_expired_moods(void)
 {
     std::time_t now = std::time(nullptr);
 
-    g_moods.erase(std::remove_if(g_moods.begin(), g_moods.end(), [&](const DigestMood& mood){ return mood.expires <= now; }), g_moods.end());
+    g_moods.erase(std::remove_if(g_moods.begin(), g_moods.end(), [&](const DigestMood& mood) { 
+        return mood.expires <= now; 
+    }), g_moods.end());
 }
 
 static void check_expiration(void)
@@ -624,7 +628,9 @@ int wd_digest_remove_item(const char* name)
         return WD_DIGEST_INVALID_ITEM;
     }
 
-    auto iterator = std::find_if(g_items.begin(), g_items.end(), [&](const DigestItem& item){ return item.name == name; });
+    auto iterator = std::find_if(g_items.begin(), g_items.end(), [&](const DigestItem& item) { 
+        return item.name == name; 
+    });
 
     if (iterator == g_items.end())
     {
@@ -1018,7 +1024,7 @@ int wd_digest_get_state_summary(char* buffer, unsigned long buffer_size)
 
     if (written < 0)
     {
-        if (buffer != nullptr && buffer_size != 0)buffer[0] = '\0';
+        if (buffer != nullptr && buffer_size != 0 && buffer[0] = '\0')
         {
             return WD_DIGEST_GENERAL_ERROR;
         }
