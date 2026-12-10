@@ -68,8 +68,8 @@ bool MoteusManager::Initialize(const std::string& config_path)
 
       if (!impl->transport)
       {
-	std::cerr << "[WDSYS MOTEUS] error: transport cret fail\n";
-	return false;
+	     std::cerr << "[WDSYS MOTEUS] error: transport cret fail\n";
+	     return false;
       }
     }
     catch (const std::exception& e)
@@ -313,10 +313,11 @@ bool MoteusManager::RegisterController(int can_id)
       verification_inserted = state.communication_verified.emplace(can_id, false).second;
       if (!verification_inserted)
       {
-	throw std::runtime_error("verif state already exists");
+	     throw std::runtime_error("verif state already exists");
       }
 
 	generation_inserted = state.generations.emplace(can_id, state.next_generation).second;
+		
 	if (!generation_inserted)
 	{
 	  throw std::runtime_error("gen already exists");
@@ -335,12 +336,12 @@ bool MoteusManager::RegisterController(int can_id)
     {
       if (verification_inserted)
       {
-	state.communication_verified.erase(can_id);
+	     state.communication_verified.erase(can_id);
       }
 
       if (generation_inserted)
       {
-	state.generations.erase(can_id);
+	     state.generations.erase(can_id);
       }
 
       std::cout << "[WDSYS MOTEUS] controller-alloc fail: " << e.what() << '\n';
@@ -397,8 +398,8 @@ bool MoteusManager::SubmitActions(const std::vector<MotorAction>& actions)
 
       if (!impl->transport)
       {
-	std::cerr << "[WDSYS MOTEUS] error: noinit\n";
-	return false;
+	     std::cerr << "[WDSYS MOTEUS] error: noinit\n";
+	     return false;
       }
     }
 
@@ -433,7 +434,7 @@ bool MoteusManager::SubmitActions(const std::vector<MotorAction>& actions)
                 break;
 
             default:
-                std::cerr << "[WDSYS MOTEUS] error: unknown action.type\n";
+                std::cerr << "[WDSYS MOTEUS] error: unknown action-type\n";
                 return false;
         }
 
@@ -483,6 +484,7 @@ bool MoteusManager::VerifyControllerCommunication(int can_id)
     std::cerr << "[WDSYS MOTEUS] error: bad can_id\n";
     return false;
   }
+  
   std::shared_ptr<moteus::Controller> controller;
   auto state = impl->verification_state;
 
@@ -526,18 +528,18 @@ bool MoteusManager::VerifyControllerCommunication(int can_id)
 
       if (it == state->generations.end() || it->second != generation)
       {
-	return;
+	     return;
       }
 
       state->communication_verified[can_id] = (error == 0);
 
       if (error == 0)
       {
-	std::cout << "[WDSYS MOTEUS] Controller " << can_id << " communication verified\n";
+	     std::cout << "[WDSYS MOTEUS] Controller " << can_id << " communication verified\n";
       }
       else
       {
-	std::cerr << "[WDSYS MOTEUS] Controller " << can_id << " verif-fail: " << error << '\n';
+	    std::cerr << "[WDSYS MOTEUS] Controller " << can_id << " verif-fail: " << error << '\n';
       }
     });
   }
@@ -552,7 +554,7 @@ bool MoteusManager::VerifyControllerCommunication(int can_id)
 
       if (it != state->generations.end() && it->second == generation)
       {
-	state->communication_verified[can_id] = false;
+	     state->communication_verified[can_id] = false;
       }
     }
     return false;
