@@ -1,141 +1,137 @@
-#include <stdio.h>
-#include "wdinithost.h"
 #include <iostream>
 #include <string>
-#include <fstream>
-#include <sstream>
-#include <stdint.h>
+#include <vector>
+#include <cstdlib>
 #include <filesystem>
-#include <array>
-// why have includes when you can  already include them in your own language?
-// add the bools in the header, so my brain doesnt explode
+#include <fstream>
 
-bool service_initialized = true;
-bool service_status = "Initializing..";
+namespace fs = std::filesystem;
 
 struct Service
 {
-	std::string name;
-	bool initialized = false;
+  std::string name;
+  std::string location;
+  bool essential;
 };
 
-std::array<Service, 14> services = {{
-    {"face_render.exe"},
-    {"imgread.exe"},
-    {"digest_reg.exe"},
-    {"linuxpraise.exe"},
-    {"demochck.exe"},
-    {"emrgchck.exe"},
-    {"prcss.exe"},
-    {"cnnct.exe"},
-    {"gpt.exe"},
-    {"c_ai_talk.exe"},
-    {"see.exe"},
-    {"flexmov.exe"},
-    {"mdterminal.exe"},
-    {"wdsys_setup.exe"}
-    // you know what? Im not even done nron_multi yet, imma end this array off for now
-	// mdterminal is a secret terminal ;)
-}};
+std::vector<Service> services;
 
-// who cares? just make it all voids and bools and hope that it doesnt break..
-
-bool reg_read(void)
+void RegisterServices()
 {
-	// read the registry to see if the setup needs to be initialized, then just
-	// if the setup mark ISNT there, start the setup
-
-	if (!service_initialized)
-	{
-		std::cout << "[WDINITHOST] UNKNOWN ERROR\n" << std::endl;
-		return 1;
-	}
-	
-	if (!srvc14_init)
-	{
-		srvc14_init = true;
-		// 2 routes: 1: start the srvc via here. 2: do it via srvce_start. Lets do 2 for now.
-	}
-	return 0;
+  services.clear();
+  
+  services.push_back({"digest_reg", "/WDSYS/system_wd/services/digest_reg.exe", true});
+  services.push_back({"regmgmt", "/WDSYS/system_wd/services/regmgmt.exe", true});
+  services.push_back({"WDSYS_Bot", "/WDSYS/api_sys/char_mind/WDSYS_Bot.exe", true});
 }
 
-bool SRVCE_START(void)
+bool LaunchService(const Service& service)
 {
-	
-	// i have no idea on how to start .exes in C++, im so cooked
-	// do placeholders for now
-	
-	if (!srvc1_init)
-	{
-		// init the .exe, but this is the placeholder so far, so just change the actual state
-		srvc1_init = true;
-	}
-	
-	// …
-	
-	if (srvc14_init = WDINITHOST_SUCCESS)
-	{
-		// start setup here
-	}
+  std::string command = "wine \"" + service.location + "\" &";
 
-	// dont do those status ones too, those are pure typin stuff that makes your fingers burn
+  std::cout << "[WDINITHOST] launching: " << service.name << '\n';
 
-	return 0;
-}
-	
-bool SRVCE_INIT(void)
-{
-	std::cout << "Initializing services.. STATUS: " << service_status  << "\n" << std::endl;
-	
-	if (SRVCE_START() != WDINITHOST_SUCCESS)
-	{
-		std::cout << "Couldnt initialize services.\n" << std::endl;
-		return 1;
-	}
+  int result = std::system(command.c_str());
 
-	service_initialized = true;
-	service_status = "Pass off ready";
-	std::cout << "Initialized. Ready to pass on.. STATUS: " << service_status << "\n" << std::endl;
-	// the main  will pass on here eventually
-	return 0;
+  if (result != 0)
+  {
+    std::cerr << "[WDINITHOST] error: lnch fail: " << service.name << '\n';
+    return false;
+  }
+
+  return true;
 }
 
-bool SRVCE_RUNTIME(void)
+bool IsSetupComplete()
 {
-	if (!service_initialized)
-	{
-		std::cout << "UNKNOWN ERROR\n" << std::endl;
-		return 1;
-	}
-	
-    service_status = "Passing off..";
-	std::cout << "Passing on to the runtime function.. STATUS: " << service_status << "\n";
-	service_status = "Runtime.";
-	std::cout << "Passed on. Entering runtime..\n" << std::endl;
-	
-	while (service_status = "Runtime.")
-	{
-        std::cout << "STATUS: " << service_status << "\n" << std::endl;
-        // runtime loop so the program keeps running
-    }
+  std::ifstream file("/WDSYS/system_wd/krnl/setup.dat");
 
-    return 0;
-}
+  if (!file.is_open())
+  {
+    return false;
+  }
 
-int main(void)
-{
-	std::cout << "Startup detected!\n" << std::endl;
-	
-	if (SRVCE_INIT() != 0)
-	{
-        std::cout << "Failed to start.\n" << std::endl;
-        return 1;
-    }
-    else
+  std::string line;
+
+  while (std::getline(file, line))
+  {
+    if (line == "setup-complete")
     {
-        if (SRVCE_RUNTIME() == 1)
-        {
-            return 1;
-        }
+      return true;
     }
+  }
+
+  return false;
+}
+
+bool LaunchSetup()
+{
+  Service setupService = {
+    "setup",
+    "/WDSYS/system_wd/krnl/setup.exe",
+    true
+  };
+
+  std::cout << "[WDINITHOST] WDSYS setup is incomplete\n";
+  std::cout << "[WDINITHOST] launching setup..\n";
+
+  return LaunchService(setupService);
+}
+
+bool InitializeServices()
+{
+  if (!IsSetupComplete())
+  {
+    return LaunchSetup();
+  }
+
+  std::cout << "[WDINITHOST] Setup complete. Starting essential services\n";
+
+  RegisterServices();
+
+  for (const Service& service : services)
+  {
+    if (service.essential)
+    {
+      if (!LaunchService(service))
+      {
+	std::cerr << "[WDINITHOST] error: lnch-srvce fail: " << service.name << '\n';
+	return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+bool LaunchByName(const std::string& name)
+{
+  for (const Service& service : services)
+  {
+    if (service.name == name)
+    {
+      return LaunchService(service);
+    }
+  }
+
+  std::cerr << "[WDINITHOST] error: unknown srvc: " << name << '\n';
+  return false;
+}
+
+int main()
+{
+  std::cout << "================================\n";
+  std::cout << "========= WDINITHOST ===========\n";
+  std::cout << "================================\n";
+
+  std::cout << "[WDINITHOST] init..\n";
+
+  if (!InitializeServices())
+  {
+    std::cerr << "[WDINITHOST] error: init fail or setup-requirement\n";
+    return 1;
+  }
+
+  std::cout << "[WDINITHOST] srvc launched!\n";
+  return 0;
 }

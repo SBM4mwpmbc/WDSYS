@@ -1,7 +1,6 @@
 // this system is based on ImDaGoatCreates' Cyn_AI python project
 // some bot stuff is trash af so i gotta come up with some new ahh stuff
-#pragma message("Compile using the DLIB and VCPKG x64 win library with c++20")
-#pragma message("TODO: Get Asterik Parser in chat response")
+#pragma message("Compile using the DLIB and VCPKG x64 win library with c++26")
 
 // too many includes
 #include <curl/curl.h>
@@ -36,6 +35,7 @@
 #include <httplib/httplib.h>
 #include <optional>
 #include "MoteusManager.h"
+#include "face_render.h"
 #include <initializer_list>
 #include <iomanip>
 #include <sstream>
@@ -43,6 +43,13 @@
 #include <dlib/opencv.h>
 #include <map>
 #include <limits>
+#include "YOLOManager.h"
+#include <unordered_map>
+#include <opencv4/opencv2/videoio.hpp>
+#include <opencv4/opencv2/imgcodecs.hpp>
+#include <opencv4/opencv2/imgproc.hpp>
+
+YOLO::YOLOManager yolo_manager;
 
 // some namespaces and some global vars
 
@@ -70,6 +77,59 @@ const char* whisper = "whisper.h";
 
 cv::Mat frame;
 
+static const std::string DIGEST_REG_PATH = "/WDSYS/system_wd/services/reg.dat";
+
+struct DigestMoodEntry
+{
+  std::string mood;
+  std::time_t expires;
+};
+
+std::vector<DigestMoodEntry> LoadDigestMoods();
+
+std::string DigestMoodToFace(const std::string& mood)
+{
+  if (mood == "Satisfied")
+  {
+    return "default/happy";
+  }
+
+  if (mood == "Happy")
+  {
+    return "default/happy";
+  }
+
+  if (mood == "Refreshed")
+  {
+    return "default/neutral";
+  }
+
+  if (mood == "Hyper")
+  {
+    return "default/shocked";
+  }
+
+  if (mood == "Hyper-Intoxicated")
+  {
+    return "default/dizzy";
+  }
+
+  return "default/neutral";
+}
+
+std::string GetDigestFaceMood()
+{
+  const auto moods = LoadDigestMoods();
+
+  if (moods.empty())
+  {
+    return "default/neutral";
+  }
+
+  // last active reg entry wins
+  return DigestMoodToFace(moods.back().mood);
+}
+
 std::string current_timestamp()
 {
   const auto now = std::chrono::system_clock::now();
@@ -92,7 +152,7 @@ std::string current_timestamp()
 
 whisper_context_params ctx_params = whisper_context_default_params();
 
-whisper_context* ctx = whisper_init_from_file_with_params("\WDSYS\api_sys\char_mind\whisper\ggml-base.en.bin", ctx_params);
+whisper_context* ctx = whisper_init_from_file_with_params("/WDSYS/api_sys/char_mind/whisper/ggml-base.en.bin", ctx_params);
 
 struct ParsedResponse
 {
@@ -212,23 +272,51 @@ bool HandleBotResponse(const std::string& response, MoteusManager& moteus_manage
     return false;
   }
 
-  ParsedResponse parsed = ProcessResponse(response);
+  ParsedResponse parsed;
 
-  // dialogue is handled sep by speech subsys
+  try
+  {
+    json response_json = json::parse(response);
+
+    if (response_json.contains("dialogue") && response_json["dialogue"].is_string())
+    {
+      parsed.dialogue = response_json["dialogue"].get<std::string>();
+    }
+
+    if (response_json.contains("actions") && response_json["actions"].is_array())
+    {
+      for (const auto& action : response_json["actions"])
+      {
+	if (!action.is_string())
+	{
+	  std::cerr << "[WDSYS BOT] error: bad action-type\n";
+	  return false;
+	}
+
+	parsed.actions.push_back(action.get<std::string>());
+      }
+    }
+  }
+  catch (const std::exception& e)
+  {
+    std::cerr << "[WDSYS BOT] error: AI-JSON prse-fail: " << e.what() << '\n';
+    return false;
+  }
+
   if (!parsed.dialogue.empty())
   {
     std::cout << "[WDSYS BOT] Dialogue: " << parsed.dialogue << '\n';
-    // speech inte
   }
 
   if (!parsed.actions.empty())
   {
     if (!SubmitParsedActions(parsed, moteus_manager))
     {
-      std::cerr << "[WDSYS BOT] error: action-submiss fail\n";
+      std::cerr << "[WDSYS BPT] error: action-submiss fail\n";
       return false;
     }
   }
+
   return true;
 }
 
@@ -669,7 +757,7 @@ json load_system_prompt(const std::string& file_path = "personality.json")
     }
     catch (const std::exception& e)
     {
-        return "";
+      return json("");
     }
 }
 
@@ -795,7 +883,7 @@ std::string get_chat_response(const char* user_input, const std::string& file_pa
 
 cv::Mat capture_webcam_frame()
 {
-    cv::VideoCapture cap(1, cv::CAP_DSHOW);
+    cv::VideoCapture cap(1, cv::CAP_V4L2);
     for (int i = 0; i < 35; i++)
     {
         bool ret = cap.read(frame);
@@ -837,43 +925,43 @@ std::string read_text_from_frame()
         return "";
     }
 
-    return image_to_text;
+    return image_to_text();
 }
 
 std::string detect_obj_from_frame()
 {
   if (frame.empty())
   {
-    return "OBJ DETECT NULL/TYPE:FRAMEEMPTY";
+    return "OBJ DETECT NULL";
   }
 
-  const char* yolo_model(bool verbose = false);
-  bool names = results.name();
-
-  std::vector<double> class_ids;
-
-  for (const auto& detection : detections) 
+  if (!yolo_manager.IsInitialized())
   {
-    class_ids.push_back(detection.class_id);
+    return "OBJ DETECT NULL";
   }
 
-  std::vector<std::string> labels;
+  const std::vector<YOLO::Detection> detections = yolo_manager.Detect(frame);
 
-  for (int c : class_ids)
+  if (detections.empty())
   {
-    labels.push_back(names[c]);
+    return "I don't see anything in my good ol' vision!";
   }
 
-  if (!labels)
+  std::unordered_map<std::string, int> summary;
+
+  for (const auto& detection : detections)
   {
-    return "OBJ DETECT NULL/TYPE:NOTLABEL";
+    if (detection.label.empty())
+    {
+      continue;
+    }
+
+    summary[detection.label]++;
   }
 
-  std::vector summary = {};
-
-  for (const auto& label : labels)
+  if (summary.empty())
   {
-    summary[label] = summary.get(label, 0)++;
+    return "OBJ DETECT NULL";
   }
 
   std::string result;
@@ -960,7 +1048,7 @@ std::string describe_faces_in_frame()
 
       for (std::size_t i = 0; i < known_face_encodings.size(); ++i)
       {
-	const double distance = dlib::length(known_face_encoding[i] - encoding);
+	const double distance = dlib::length(known_face_encodings[i] - encoding);
 	if (distance < best_distance)
 	{
 	  best_distance = distance;
@@ -1122,6 +1210,84 @@ const char* recognize_face_greeting()
     return "FACE RECOG ERROR";
   }
 }
+
+std::vector<DigestMoodEntry> LoadDigestMoods()
+{
+  std::vector<DigestMoodEntry> moods;
+
+  std::ifstream file(DIGEST_REG_PATH);
+
+  if (!file.is_open())
+  {
+    std::cerr << "[WDSYS BOT] error: digest-reg unavail\n";
+    return moods;
+  }
+
+  std::string line;
+  bool in_mood_block = false;
+  DigestMoodEntry current{};
+
+  while (std::getline(file, line))
+  {
+    if (line.find("[ \"DIGEST MOOD - ") != std::string::npos)
+    {
+      in_mood_block = true;
+      current = {};
+      continue;
+    }
+
+    if (!in_mood_block)
+    {
+      continue;
+    }
+
+    if (line.find("VALUEDATA=") != std::string::npos)
+    {
+      std::size_t start = line.find('"', line.find("VALUEDATA="));
+
+      if (start != std::string::npos)
+      {
+	++start;
+	std::size_t end = line.find('"', start);
+
+	if (end != std::string::npos)
+	{
+	  current.mood = line.substr(start, end - start);
+	}
+      }
+    }
+
+    if (line.find("EXPIRES=") != std::string::npos)
+    {
+      std::size_t start = line.find("EXPIRES=");
+      start += 8;
+
+      std::size_t end = line.find(':', start);
+      std::string value = line.substr(start, end - start);
+
+      try
+      {
+	current.expires = static_cast<std::time_t>(std::stoll(value));
+      }
+      catch (...)
+      {
+	current.expires = 0;
+      }
+    }
+
+    if (line.find(":APPLY:") != std::string::npos)
+    {
+      if (!current.mood.empty() && current.expires > std::time(nullptr))
+      {
+	moods.push_back(current);
+      }
+
+      in_mood_block = false;
+    }
+  }
+
+  return moods;
+}
   
 double similarity_ratio(const std::string& a, const std::string& b)
 {
@@ -1253,6 +1419,9 @@ int BTMN(MoteusManager& moteus_manager)
       if (!wake_text.empty() && precise_wakeword_detected(wake_text))
       {
 	in_conversation = true;
+
+	FaceRender::DisplayMood(GetDigestFaceMood());
+	
 	if (current_speaker == "Unknown")
 	{
 	  current_speaker = USER_NAME;
@@ -1267,7 +1436,7 @@ int BTMN(MoteusManager& moteus_manager)
   }
 
 
-    user_input = hybrid_recognize_speech();
+    std::string user_input = hybrid_recognize_speech();
 
     if (user_input.empty())
     {
@@ -1277,7 +1446,7 @@ int BTMN(MoteusManager& moteus_manager)
     std::string user_text_lower = user_input;
 
     std::transform(user_text_lower.begin(), user_text_lower.end(), user_text_lower.begin(), [](unsigned char c) {
-      return static_cast<char(std::tolower(c));
+      return static_cast<char>(std::tolower(c));
     });
 
     if (check_for_depart(user_text_lower))
@@ -1298,6 +1467,7 @@ int BTMN(MoteusManager& moteus_manager)
 	  };
 
 	  std::cout << response.dump(2) << '\n';
+	  std::string response_text = response.dump();
 	  auto_update_memory(user_input.c_str(), response_text.c_str());
 	  return 0;
 	}
@@ -1308,7 +1478,7 @@ int BTMN(MoteusManager& moteus_manager)
 
 	  json response;
 	  
-	  if (!detected_text.empty())
+	  if (!text.empty())
 	  {
 	    response = {
 	      {"dialogue", "It says " + text}
@@ -1316,7 +1486,7 @@ int BTMN(MoteusManager& moteus_manager)
 	  }
 	  else
 	  {
-	    json response = {
+	    response = {
 	      {"dialogue", "There's no text there? Jeez, I hate pranks like this.."}
 	    };
 	  }
@@ -1332,7 +1502,7 @@ int BTMN(MoteusManager& moteus_manager)
 	  std::string faces_desc = describe_faces_in_frame();
 
 	  json response = {
-	    {"dialogue", faces_desc ? faces_desc : "I can't identify anyone, genius."}
+	    {"dialogue", faces_desc.empty() ? "I can't identify anyone, genius." : faces_desc}
 	  };
 
 	  std::string response_text = response.dump(); // wait brb response is taking a massive fucking dump
@@ -1347,9 +1517,9 @@ int BTMN(MoteusManager& moteus_manager)
 	{
 	  frame = capture_webcam_frame();
 	  std::string faces_description = describe_faces_in_frame();
-	  std::string obj_desc = detect_objects_from_frame();
+	  std::string obj_desc = detect_obj_from_frame();
 
-	  std::string dialogue1 = faces_description ? faces_description : "I don't see.. anyone?";
+	  std::string dialogue1 = faces_description.empty() ? "I don't see.. anyone?" : faces_description;
 	  std::string dialogue2 = std::string(" I also see ") + (obj_desc.empty() ? "nothing unusual." : obj_desc);
 	  std::string dialogue = dialogue1 + dialogue2;
 
@@ -1435,6 +1605,11 @@ int main(void)
   {
     std::cerr << "[WDSYS BOT] error: config: " << e.what() << '\n';
     return 1;
+  }
+
+  if (!yolo_manager.Initialize("/WDSYS/api_sys/char_mind/yolov5n.onnx"))
+  {
+    std::cerr << "[WDSYS BOT] error: yolo-init fail\n";
   }
 
   if (!initialize_face_models())

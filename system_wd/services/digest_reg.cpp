@@ -148,7 +148,7 @@ static const CustomDigestItem CUSTOM_ITEMS[] =
         "Battery Acid",
         WD_DIGEST_DRINK,
         "Dizzy",
-        "Hyper",
+        "Hyper-Intoxicated",
         60, 85, 45, 40
     },
 
@@ -693,6 +693,13 @@ int wd_digest_consume(const char* name)
     effect.expires = now + 300;
 
     g_effects.push_back(effect);
+
+    DigestMood mood;
+
+    mood.name = item->mood;
+    mood.expires = now + 300;
+
+    g_moods.push_back(mood);
 
     g_active = true;
 
