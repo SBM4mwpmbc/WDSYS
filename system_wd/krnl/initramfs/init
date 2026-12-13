@@ -1,81 +1,88 @@
 #!/bin/sh
 
+# WDSYS /init for ARM64
+
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export HOME=/root
+export USER=root
+
 echo
 echo "[WDSYS /init] Worker Drone System"
 echo "[WDSYS /init] Linux kernel initialized"
 echo "[WDSYS /init] Starting WDSYS userspace..."
 echo
 
-echo
-echo "[WDSYS /init] Mounting directories.."
-echo
+# enviroment init
 
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /dev/shm /run /tmp /var/lib/dbus /run/dbus
-mount -t devpts devpts /dev/pts
+echo "[WDSYS /init] Initializing enviro."
+
+mkdir -p /run /tmp /var/lib/dbus /run/dbus
+
+# virtual fs mnts
+
+echo "[WDSYS /init] Mounting virtual fs.."
+
+mount -t proc proc /proc || echo "[WDSYS /init] error: proc-mnt fail"
+mount -t sysfs sysfs /sys || echo "[WDSYS /init] error: sysfs-mnt fail"
+mount -t devtmpfs devtmpfs /dev || echo "[WDSYS] error: devtmpfs-mnt fail"
+
+mkdir -p /dev/pts /dev/shm
 mount -t tmpfs tmpfs /dev/shm
+
+mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /run
+mkdir -p /run/dbus
 mount -t tmpfs tmpfs /tmp
+
 chmod 1777 /dev/shm /tmp
 
-echo
-echo "[WDSYS /init] Bringing up loopback interface.."
-echo
+# krnl modules and networking
+
+echo "[WDSYS /init] network init.."
 
 ip link set lo up
 
-echo
-echo "[WDSYS /init] Loading M.2 cell kernel drivers (PCIe/MHI modes with USB 3.0)"
-echo
+echo "[WDSYS /init] loading M.2 drivers"
 
 depmod -a 2>/dev/null
-for mod in option usb_wwan qmi_wwan cdc_mbim cdc_ncm mhi_bus mhi_pci_generic mhi_wwan_ctrl mhi_wwan_mbim iosm; do
-	modprobe "$mod" 2>dev/null
+
+for mod in option usb_wwan qmi_wwan cdc_mbim cdc_ncm mhi mhi_pci_generic mhi_wwan_ctrl mhi_wwan_mbim
+do
+	modprobe "$mod" 2>/dev/null
 done
 
-echo
-echo "[WDSYS /init] Starting udev for M.2 nodes appearance.."
-echo
+# device mgmt
+echo "[WDSYS /init] Starting eudev"
 
-/lib/systemd/systemd-udevd --daemon
-udevadm trigger --action=add
-udevadm settle --timeout=10
+/sbin/udevd --daemon
 
-echo
-echo "[WDSYS /init] Starting Dbus sysbus.."
-echo
+/sbin/udevadm trigger --action=add
+/sbin/udevadm settle --timeout=10
 
-mkdir -p /run/dbus
-dbus-uuidgen --ensure=/etc/machine-id
-dbus-uuidgen --ensure=/var/lib/dbus/machine-id
-dbus-daemon --system --fork
+# sys srvc
 
-echo
-echo "[WDSYS /init] Starting Modem and Network Manager.."
-echo
+echo "[WDSYS /init] Starting D-Bus"
+
+/usr/bin/dbus-uuidgen --ensure=/etc/machine-id
+/usr/bin/dbus-uuidgen --ensure=/var/lib/dbus/machine-id
+
+/usr/bin/dbus-daemon --system --fork
+
+echo "[WDSYS /init] Starting ModemManager.."
 
 /usr/sbin/ModemManager &
+
 sleep 2
+
+echo "[WDSYS /init] Starting NetworkManager.."
+
 /usr/sbin/NetworkManager &
 
-echo
-echo "[WDSYS /init] Exporting WINE pkg enviro vars.."
-echo
-
-export HOME=/root
-export USER=root
-export WINEPREFIX=/root/.wine
-export WINEARCH=win64
-export WINEDEBUG=-ALL
+# WDSYS handoff
 
 echo
-echo "[WDSYS /init] Forwarding procedures to wdinithost..."
-echo
-
-echo "[WDSYS /init] Userspace initialized"
-echo "[WDSYS /init] WDSYS boot successful"
+echo "[WDSYS /init] Userspace init complete"
+echo "[WDSYS /init] Forwarding ctrl to wdinithost"
 echo
 
 exec /bin/sh

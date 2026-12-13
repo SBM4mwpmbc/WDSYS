@@ -1,0 +1,48 @@
+#pragma once
+
+#include <vector>
+#include <string> // hey, its me, its fuckity!
+#include <optional>
+
+enum class MotorActionType
+{
+  Wave,
+  TurnHead,
+  TurnBody,
+  BendDown,
+  Spin,
+  Walk,
+  JogRun,
+  GrabObject
+};
+
+enum class ActionVariant
+{
+  None,
+  SideToSide,
+  LookBothWays
+};
+
+struct MotorAction
+{
+  MotorActionType type;
+  ActionVariant variant = ActionVariant::None;
+  std::optional<double> duration_seconds;
+};
+
+class MoteusManager
+{
+public:
+  MoteusManager();
+
+  bool Initialize();
+  void Shutdown();
+
+  bool IsInitialized() const;
+
+  bool SubmitActions(const std::vector<MotorAction>& actions);
+
+private:
+  bool initialized = false;
+};
+ 
