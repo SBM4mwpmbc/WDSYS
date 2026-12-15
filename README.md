@@ -9,7 +9,7 @@ The /init does link to the userspace now, but it doesnt link to wdinithost yet, 
 Also, before compiling, read the README.md in system_wd/krnl/initramfs. It might save you for an error later.
 
 > [!IMPORTANT]
-> Do NOT install this on a normal computer. Install this on a VM (for testing), or install it on the Worker Drone on Amazon (which has not yet been released.)
+> Do NOT install this on a normal computer. Install this on a QEMU system mode emulation running ARM64 for testing or install it on the Worker Drone on Amazon (which has not yet been released.)
 
 This uses multiple open source libaries from vcpkg.
 
