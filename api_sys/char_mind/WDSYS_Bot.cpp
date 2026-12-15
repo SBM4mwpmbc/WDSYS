@@ -5,7 +5,6 @@
 // too many includes
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
-#include <portaudio.h>
 #include <tesseract/baseapi.h>
 #include <leptonica/allheaders.h>
 #include <random>
@@ -19,8 +18,8 @@
 #include <iostream>
 #include <fstream>
 #include <vector>
-#include <WDSYSMICWEBBOT/microphone_index.hpp>
-#include <WDSYSMICWEBBOT/webcam_index.hpp>
+#include <microphone_index.hpp>
+#include <webcam_index.hpp>
 #include <cstddef>
 #include <cctype>
 #include <stdexcept>
@@ -57,7 +56,6 @@ static std::string trim(const std::string& text);
 std::string read_text_from_frame();
 std::string describe_faces_in_frame();
 std::string detect_obj_from_frame();
-std::string get_chat_response(const char* user_input);
 bool precise_wakeword_detected(const std::string& transcript);
 std::string hybrid_recognize_speech();
 
@@ -334,7 +332,25 @@ void ReportMotorControllerStatus(const MoteusManager& manager)
 
   for (const auto& controller : controllers)
   {
-    std::cout << "CAN ID: " << controller.can_id << " | Registered: " << (controller.registered ? "YES" : "NO") << " | Communication verified: " << (controller.communication_verified ? "YES" : "NO") << '\n';
+    const char* communication_text = "UNKNOWN";
+
+    switch (controller.communication_state)
+    {
+      case CommunicationState::NotChecked:
+        communication_text = "NOT CHECKED";
+        break;
+      case CommunicationState::Pending:
+        communication_text = "PENDING";
+        break;
+      case CommunicationState::Verified:
+        communication_text = "VERIFIED";
+        break;
+      case CommunicationState::Failed:
+        communication_text = "FAILED";
+        break;
+    }
+
+    std::cout << "CAN ID: " << controller.can_id << " | Registered: " << (controller.registered ? "YES" : "NO") << " | Communication: " << communication_text << '\n';
   }
 }
 

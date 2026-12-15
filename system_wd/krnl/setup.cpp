@@ -781,14 +781,6 @@ bool CREATE_PARTITIONS()
     return false;
   }
 
-  // partition layout
-  const std::string partition_script =
-    "label: gpt\n"
-    "unit: MiB\n"
-    "\n"
-    "start=1, size=512, type=c\n"
-    "type=linux\n";
-
   std::cout << "[WDSYS SETUP] TARGET: " << target_ssd << '\n';
   std::cout << "[WDSYS SETUP] LAYOUT: GPT / 512 MiB BOOT / ROOT remainder\n";
 
@@ -831,6 +823,8 @@ bool CREATE_PARTITIONS()
   // prnt prcss
   close(pipefd[0]);
 
+  // partition layout
+
   const std::string partition_script =
     "label: gpt\n"
     "unit: sectors\n"
@@ -854,7 +848,7 @@ bool CREATE_PARTITIONS()
       break;
     }
 
-    written += static_cast<size_t(result);
+    written += static_cast<size_t>(result);
   }
 
   close(pipefd[1]);

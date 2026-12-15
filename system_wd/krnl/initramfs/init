@@ -80,9 +80,56 @@ echo "[WDSYS /init] Starting NetworkManager.."
 
 # WDSYS handoff
 
-echo
-echo "[WDSYS /init] Userspace init complete"
-echo "[WDSYS /init] Forwarding ctrl to wdinithost"
-echo
+echo "[WDSYS /init] Waiting for WDSYS_ROOT to respond.."
 
-exec /bin/sh
+mkdir -p /wdsys_root
+
+ROOT_DEVICE=""
+
+for attempt in $(seq 1 30); do
+	ROOT_DEVICE="$(findfs LABEL=WDSYS_ROOT 2>/dev/null)"
+
+	if [ -n "$ROOT_DEVICE" ] && [ -b "$ROOT_DEVICE" ]; then
+		break
+	fi
+
+	ROOT_DEVICE=""
+	sleep 1
+done
+
+if [ -z "$ROOT_DEVICE" ]; then
+	echo "[WDSYS /init] error: fatal: WDSYS_ROOT not found"
+	exec /bin/sh
+fi
+
+echo "[WDSYS /init] Found root: $ROOT_DEVICE"
+
+if ! mount -t ext4 "$ROOT_DEVICE" /wdsys_root; then
+	echo "[WDSYS /init] error: fatal: root-mnt fail"
+	exec /bin/sh
+fi
+
+if [ ! -x /wdsys_root/WDSYS/system_wd/krnl/wdinithost ]; then
+	echo "[WDSYS /init] error: fatal: wdinithost missing"
+	exec /bin/sh
+fi
+
+echo "[WDSYS /init] Rootfs verified"
+
+# prepare newroot
+
+echo "[WDSYS /init] Preparing rootfs"
+
+mkdir -p /wdsys_root/proc
+mkdir -p /wdsys_root/sys
+mkdir -p /wdsys_root/dev
+mkdir -p /wdsys_root/run
+mkdir -p /wdsys_root/tmp
+
+echo "[WDSYS /init] moving virtualfs.."
+
+mount --move /proc /wdsys_root/proc
+mount --move /sys /wdsys_root/sys
+mount --move /dev /wdsys_root/dev
+mount --move /tmp /wdsys_root/tmp
+mount --move /run /wdsys_root/run

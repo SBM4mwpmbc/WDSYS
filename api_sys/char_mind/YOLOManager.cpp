@@ -121,9 +121,9 @@ namespace YOLO
       cv::Mat class_scores(1, CLASS_COUNT, CV_32F, const_cast<float*>(row + 5));
 
       cv::Point class_id_point;
-      double class_source;
+      double class_score;
 
-      cv::minMaxLoc(class_scores, nullptr, &class_source, nullptr, &class_id_point);
+      cv::minMaxLoc(class_scores, nullptr, &class_score, nullptr, &class_id_point);
 
       const float confidence = objectness * static_cast<float>(class_score);
 
@@ -162,7 +162,7 @@ namespace YOLO
     {
       const int clas_id = class_ids[index];
 
-      detections.push_back({CLASS_NAMES[class_id], scores[index], class_id, boxes[index]});
+      detections.push_back({CLASS_NAMES[clas_id], scores[index], clas_id, boxes[index]});
     }
 
     return detections;

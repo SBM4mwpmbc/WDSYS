@@ -7,6 +7,11 @@
 #include <sstream>
 #include <chrono>
 #include <ctime>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <cerrno>
+#include <cstring>
 
 namespace fs = std::filesystem;
 
@@ -23,23 +28,30 @@ void RegisterServices()
 {
   services.clear();
   
-  services.push_back({"digest_reg", "/WDSYS/system_wd/services/digest_reg.exe", true});
-  services.push_back({"regmgmt", "/WDSYS/system_wd/services/regmgmt.exe", true});
-  services.push_back({"WDSYS_Bot", "/WDSYS/api_sys/char_mind/WDSYS_Bot.exe", true});
+  services.push_back({"digest_reg", "/WDSYS/system_wd/services/digest_reg", true});
+  services.push_back({"regmgmt", "/WDSYS/system_wd/services/regmgmt", true});
+  services.push_back({"WDSYS_Bot", "/WDSYS/api_sys/char_mind/WDSYS_Bot", true});
 }
 
 bool LaunchService(const Service& service)
 {
-  std::string command = "wine \"" + service.location + "\" &";
-
   std::cout << "[WDINITHOST] launching: " << service.name << '\n';
 
-  int result = std::system(command.c_str());
+  pid_t pid = fork();
 
-  if (result != 0)
+  if (pid < 0)
   {
-    std::cerr << "[WDINITHOST] error: lnch fail: " << service.name << '\n';
+    std::cerr << "[WDINITHOST] error: fork-fail: " << service.name << " " << strerror(errno) << '\n';
     return false;
+  }
+
+  if (pid == 0)
+  {
+    execl(service.location.c_str(), service.location.c_str(), static_cast<char*>(nullptr));
+
+    std::cerr << "[WDINITHOST] error: exec fail: " << service.name << " " << strerror(errno) << '\n';
+
+    _exit(127);
   }
 
   return true;
@@ -71,7 +83,7 @@ bool LaunchSetup()
 {
   Service setupService = {
     "setup",
-    "/WDSYS/system_wd/krnl/setup.exe",
+    "/WDSYS/system_wd/krnl/setup",
     true
   };
 
@@ -175,13 +187,14 @@ bool CreateSnapshot()
     std::string snapshotName = "snapshot_" + std::to_string(timestamp);
     fs::path destination = snapshotRoot / snapshotName;
 
-    for (const auto& entry : fs::recursive_directory_iterator(source, fs::directory_options::skip_permission_denied))
+    for (fs::recursive_directory_iterator it(source, fs::directory_options::skip_permission_denied), end; it != end; ++it)
     {
+      const auto& entry = *it;
       if (entry.path() == snapshotRoot)
       {
 	if (entry.is_directory())
 	{
-	  entry.disable_recursion_pending();
+	  it.disable_recursion_pending();
 	}
 
 	continue;

@@ -1031,8 +1031,9 @@ int wd_digest_get_state_summary(char* buffer, unsigned long buffer_size)
 
     if (written < 0)
     {
-        if (buffer != nullptr && buffer_size != 0 && buffer[0] = '\0')
+        if (buffer != nullptr && buffer_size != 0)
         {
+            buffer[0] = '\0';
             return WD_DIGEST_GENERAL_ERROR;
         }
     }

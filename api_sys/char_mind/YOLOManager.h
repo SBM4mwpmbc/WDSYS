@@ -21,7 +21,7 @@ namespace YOLO
     bool Initialize(const std::string& model_path);
 
     std::vector<Detection> Detect(const cv::Mat& frame, float confidence_threshold = 0.45f);
-    bool IsInitialzed() const;
+    bool IsInitialized() const;
 
   private:
     cv::dnn::Net network;
