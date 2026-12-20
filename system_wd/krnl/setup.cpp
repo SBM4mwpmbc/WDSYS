@@ -48,7 +48,7 @@ int disksetupwriteconfig()
 {
     std::cout << "[WDSYS SETUP] Reading SETUP.dat\n" << std::endl;
 
-    std::ofstream setup_file("SETUP.dat");
+    std::ofstream setup_file("/WDSYS/system_wd/krnl/SETUP.dat");
 
     if (setup_file.is_open())
     {
@@ -66,7 +66,7 @@ int disksetupwriteconfig()
 
 int validate_system()
 {
-    std::cout << "Validating the system...\n" << std::endl;
+    std::cout << "Validating the system...\n";
 
     //check arch
     struct utsname sysinfo;
@@ -177,7 +177,7 @@ int is_installer_device(const std::string& device, bool& is_installer)
 
     stream >> mount_id >> parent_id >> major_minor >> root >> mount_point >> options;
 
-    if (mount_point != "/" && mount_point != "/media/usb")
+    if (mount_point != "/" && mount_point != "/media/usb" && mount_point != "/WDSYS_ROOT")
     {
       continue;
     }
@@ -327,28 +327,35 @@ int is_root_device(const std::string& device, bool& is_root)
     std::string filesystem;
     std::string mount_source;
     std::string super_options;
-
     if (!(stream >> filesystem >> mount_source >> super_options))
     {
       std::cerr << "[WDSYS SETUP] Invalid root mount source\n";
       return 3;
     }
 
-    // resolve UUIDS and dev disk by- symlinks again
-    std::error_code ec; // FUCK
+    // identifiy ram-backed roots
+   
+    if (mount_source == "rootfs" || mount_source == "ramfs" || mount_source == "tmpfs")
+    {
+      root_device.clear();
+      root_mount_found = true;
+      break;
+    }
+    
+    // resolve physical root-dev and by-* symlinks
+    std::error_code ec;
 
     fs::path resolved_source = fs::canonical(mount_source, ec);
-
+    
     if (ec)
     {
-      std::cerr << "[WDSYS SETUP] Cannot resolve root fs source: " << mount_source << '\n';
+      std::cerr << "[WDSYS SETUP] error: resolve rootfs src err: " << mount_source << '\n';
       return 4;
     }
 
-    // ensure source is a dev under /dev
     if (resolved_source.parent_path() != "/dev")
     {
-      std::cerr << "[WDSYS SETUP] Unsupported root fs source: " << resolved_source << '\n';
+      std::cerr << "[WDSYS SETUP] error: unsprtd rootfs src: " << resolved_source << '\n';
       return 5;
     }
 
@@ -365,12 +372,17 @@ int is_root_device(const std::string& device, bool& is_root)
   }
 
   // resolve physical disk containing the root fs
-  std::string root_disk = get_parent_disk(root_device);
+  std::string root_disk;
 
-  if (root_disk.empty())
+  if (!root_disk.empty())
   {
-    std::cerr << "[WDSYS SETUP] Cannot identify root parent disk\n";
-    return 7;
+    root_disk = get_parent_disk(root_device);
+
+    if (root_disk.empty())
+    {
+      std::cerr << "[WDSYS SETUP] error: cant identifity root-prnt disk\n";
+      return 7;
+    }
   }
 
   // resolve candidate disk
@@ -413,7 +425,7 @@ int detect_ssd()
     std::string device = entry.path().filename().string();
 
     // ram, loop, and zram ignoration
-    if (device.starts_with("loop") || device.starts_with("ram") || device.starts_with("zram"))
+    if (device.starts_with("loop") || device.starts_with("ram") || device.starts_with("zram") || device.starts_with("mtdblock"))
     {
       continue;
     }
@@ -663,7 +675,7 @@ std::string get_partition_path(const std::string& device, int partition)
   return device + std::to_string(partition);
 }
 
-bool is_mounted(const std::string& device)
+bool is_mounted(const std::string& mountpoint)
 {
   std::ifstream mounts("/proc/self/mounts");
   std::string source, target, filesystem, options;
@@ -671,7 +683,7 @@ bool is_mounted(const std::string& device)
 
   while (mounts >> source >> target >> filesystem >> options >> dump >> pass)
   {
-    if (source == device)
+    if (target == mountpoint)
     {
       return true;
     }
@@ -682,41 +694,37 @@ bool is_mounted(const std::string& device)
 
 // u o
 
-bool WipeDrivePOSIX(const char* devicePath)
+bool PREPARE_TARGET_DRIVE(const char* devicePath)
 {
-  std::cout << "\n[WDSYS SETUP] Preparing drive wiping..\n";
+  std::cout << "\n[WDSYS SETUP] Preparing target drive for partitioning..\n";
 
-  // check the supplied paths bastard!
   if (devicePath == nullptr || target_ssd.empty())
   {
     std::cerr << "[WDSYS SETUP] error: bad dev-target\n";
     return false;
   }
 
-  // make sure requested devices matches selection
   if (target_ssd != devicePath)
   {
-    std::cerr << "[WDSYS SETUP] secure error: dev-target mismatch\n";
+    std::cerr << "[WDSYS SETUP] error: dev-target mismatch\n";
     return false;
   }
 
-  // revalidate selected target
   if (validate_target(target_ssd) != 0)
   {
     std::cerr << "[WDSYS SETUP] error: target validation fail\n";
     return false;
   }
 
-  // open target device
-  int fd = open(devicePath, O_RDWR | O_CLOEXEC);
+  int fd = open(devicePath, O_RDONLY | O_CLOEXEC);
 
   if (fd < 0)
   {
-    std::cerr << "[WDSYS SETUP] error: dev-target openfail: " << strerror(errno) << '\n';
+    std::cerr << "[WDSYS SETUP] error: dev-target openfail: "
+              << strerror(errno) << '\n';
     return false;
   }
 
-  // verify block device
   struct stat device_info {};
 
   if (fstat(fd, &device_info) != 0 || !S_ISBLK(device_info.st_mode))
@@ -726,41 +734,28 @@ bool WipeDrivePOSIX(const char* devicePath)
     return false;
   }
 
-  // retrieve device capacity
   unsigned long long capacity = 0;
 
   if (ioctl(fd, BLKGETSIZE64, &capacity) != 0)
   {
-    std::cerr << "[WDSYS SETUP] error: dev-capac retrieval fail: " << strerror(errno) << '\n';
+    std::cerr << "[WDSYS SETUP] error: dev-capacity retrieval fail: "
+              << strerror(errno) << '\n';
     close(fd);
     return false;
   }
 
-  std::cout << "[WDSYS SETUP] TARGET: " << devicePath << '\n' << "[WDSYS SETUP] CAPACITY: " << capacity << " bytes\n";
+  std::cout << "[WDSYS SETUP] TARGET: " << devicePath << '\n'
+            << "[WDSYS SETUP] CAPACITY: " << capacity << " bytes\n";
 
-  // wipe drive
-  uint64_t range[2] = { 0, capacity };
-
-  if (ioctl(fd, BLKSECDISCARD, range) < 0)
-  {
-    std::cerr << "[WDSYS SETUP] error: BLKSECDISCARD ioctl fail: " << strerror(errno) << '\n';
-    close(fd);
-    return false;
-  }
-  else
-  {
-    printf("[WDSYS SETUP] Drive Wiping  complete. Preparing to create partition tables..\n");
-  }
-
-  // close target device
   if (close(fd) != 0)
   {
-    std::cerr << "[WDSYS SETUP] error: dev-target fdclose fail: " << strerror(errno) << '\n';
+    std::cerr << "[WDSYS SETUP] error: dev-target fdclose fail: "
+              << strerror(errno) << '\n';
     return false;
   }
 
-  printf("[WDSYS SETUP] Drive preparation completed!!\n");
-  printf("[WDSYS SETUP] Proceeding to partition the drive..\n");
+  std::cout << "[WDSYS SETUP] Target validation complete.\n";
+  std::cout << "[WDSYS SETUP] Proceeding to partition creation..\n";
 
   return true;
 }
@@ -996,7 +991,7 @@ bool IMPORT_BOOT_PARTITIONFILES()
 {
   printf("\n[WDSYS SETUP] Importing boot files..\n");
 
-  const std::string source = "/boot/";
+  const std::string source = "/WDSYS_ROOT/boot/";
   const std::string destination = "/mnt/wdsys_boot/";
 
   // validate src dir
@@ -1024,7 +1019,7 @@ bool IMPORT_BOOT_PARTITIONFILES()
   std::cout << "[WDSYS SETUP] DESTINATION: " << destination << '\n';
 
   // copy boot files
-  if (!run_program({"cp", "-a", source + ".", destination}))
+  if (!run_program({"busybox", "cp", "-a", source + ".", destination}))
   {
     std::cerr << "[WDSYS SETUP] error: bootfile import fail\n";
     return false;
@@ -1056,7 +1051,7 @@ bool ROOTFS_EXTR()
 {
   printf("\n[WDSYS SETUP] Extracting rootfs. fs:ext4\n");
 
-  const std::string source = "/rootfs.tar";
+  const std::string source = "/WDSYS_ROOT/rootfs.tar";
   const std::string destination = "/mnt/wdsys_root";
 
   //validate archive
@@ -1091,7 +1086,7 @@ bool ROOTFS_EXTR()
 
 
   // extract
-  if (!run_program({"tar", "--extract", "--file=" + source, "--directory=" + destination}))
+  if (!run_program({"busybox", "tar", "--extract", "--file=" + source, "--directory=" + destination}))
   {
     std::cerr << "[WDSYS SETUP] error: rootfs extr fail\n";
     return false;
@@ -1113,7 +1108,7 @@ bool WDSYSROOT_IMPORT()
 {
   printf("\n[WDSYS SETUP] Importing WDSYS..\n");
 
-  const std::string source = "/WDSYS";
+  const std::string source = "/WDSYS_ROOT/WDSYS";
   const std::string destination = "/mnt/wdsys_root/WDSYS";
   const std::string root_mount = "/mnt/wdsys_root";
 
@@ -1149,7 +1144,7 @@ bool WDSYSROOT_IMPORT()
   std::cout << "[WDSYS SETUP] DESTINATION: " << destination << '\n';
 
   // import WDSYS
-  if (!run_program({"cp", "-a", source, root_mount}))
+  if (!run_program({"busybox", "cp", "-a", source, root_mount}))
   {
     std::cerr << "[WDSYS SETUP] error: WDSYS import fail\n";
     return false;
@@ -1206,16 +1201,13 @@ bool get_partition_uuid(const std::string& device, std::string& uuid)
     close(pipefd[1]);
 
     char* args[] = {
+      const_cast<char*>("busybox"),
       const_cast<char*>("blkid"),
-      const_cast<char*>("-s"),
-      const_cast<char*>("UUID"),
-      const_cast<char*>("-o"),
-      const_cast<char*>("value"),
       const_cast<char*>(device.c_str()),
       nullptr
     };
 
-    execvp("blkid", args);
+    execvp("busybox", args);
     _exit(127);
   }
 
@@ -1248,10 +1240,23 @@ bool get_partition_uuid(const std::string& device, std::string& uuid)
   }
 
   // remove trailing newlines
-  while (!uuid.empty() && std::isspace(static_cast<unsigned char>(uuid.back())))
+  const std::string marker = "UUID=\"";
+  size_t start = uuid.find(marker);
+
+  if (start == std::string::npos)
   {
-    uuid.pop_back();
+    return false;
   }
+
+  start += marker.length();
+  size_t end = uuid.find('"', start);
+  
+  if (end == std::string::npos)
+  {
+    return false;
+  }
+
+  uuid = uuid.substr(start, end - start);
 
   return !uuid.empty();
 }
@@ -1273,13 +1278,13 @@ bool GENERATE_FSTAB()
   const std::string boot_partition = get_partition_path(target_ssd, 1);
 
   // verify that correct partitions are mnted at their desti
-  if (!run_program({"findmnt", "--noheadings", "--source", root_partition, "--target", root_mount}))
+  if (!is_mounted(root_mount))
   {
     std::cerr << "[WDSYS SETUP] error: root-partition mnt mismatch\n";
     return false;
   }
 
-  if (!run_program({"findmnt", "--noheadings", "--source", boot_partition, "--target", boot_mount}))
+  if (!is_mounted(boot_mount))
   {
     std::cerr << "[WDSYS SETUP] error: boot-partition mnt mismatch\n";
     return false;
@@ -1388,13 +1393,13 @@ bool finalize_setup()
   const std::string boot_partition = get_partition_path(target_ssd, 1);
 
   // verify mnt locat
-  if (!run_program({"findmnt", "--noheadings", "--source", root_partition, "--target", root_mount}))
+  if (!is_mounted(root_mount))
   {
     std::cerr << "[WDSYS SETUP] error: root-partition mnt verify fail\n";
     return false;
   }
 
-  if (!run_program({"findmnt", "--noheadings", "--source", boot_partition, "--target", boot_mount}))
+  if (!is_mounted(boot_mount))
   {
     std::cerr << "[WDSYS SETUP] error: boot-partition mnt verify fail\n";
     return false;
@@ -1493,8 +1498,8 @@ int main()
   std::cout << "    WDSYS SETUP AND INSTALLATION WIZARD\n";
   std::cout << "============================================\n\n";
 
-  printf("[WDSYS SETUP] Validating the installer enviroment..");
-  printf("[WDSYS SETUP] !!WARNING!! Please keep this installer supervised otherwise said so.");
+  printf("[WDSYS SETUP] Validating the installer enviroment..\n");
+  printf("[WDSYS SETUP] !!WARNING!! Please keep this installer supervised otherwise said so.\n");
 
   if (validate_system() != 0)
   {
@@ -1550,7 +1555,7 @@ int main()
   }
 
   // prepare selected drive
-  if (!WipeDrivePOSIX(target_ssd.c_str()))
+  if (!PREPARE_TARGET_DRIVE(target_ssd.c_str()))
   {
     std::cerr << "[WDSYS SETUP] Drive preparation failed. Maybe check your SSD then redo?\n";
     return 1;
@@ -1577,6 +1582,14 @@ int main()
   if (ec)
   {
     std::cerr << "[WDSYS SETUP] Failed to create boot mount directory: " << ec.message() << " Maybe check the boot partition and redo?" << '\n';
+    return 1;
+  }
+
+  fs::create_directories("/mnt/wdsys_root", ec);
+
+  if (ec)
+  {
+    std::cerr << "[WDSYS SETUP] error: cret-root-mnt dir fail: " << ec.message() << '\n';
     return 1;
   }
 
@@ -1631,13 +1644,13 @@ int main()
 
   std::cout << "[WDSYS SETUP] Unmounting installed filesystems.\n";
 
-  if (!run_program({"umount", "/mnt/wdsys_boot"}))
+  if (!run_program({"busybox", "umount", "/mnt/wdsys_boot"}))
   {
     std::cerr << "[WDSYS SETUP] Boot partition unmount failed. Maybe retry?\n";
     return 1;
   }
 
-  if (!run_program({"umount", "/mnt/wdsys_root"}))
+  if (!run_program({"busybox", "umount", "/mnt/wdsys_root"}))
   {
     std::cerr << "[WDSYS SETUP] Root partition unmount failed. Maybe retry?\n";
     return 1;

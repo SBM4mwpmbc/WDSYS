@@ -82,54 +82,127 @@ echo "[WDSYS /init] Starting NetworkManager.."
 
 echo "[WDSYS /init] Waiting for WDSYS_ROOT to respond.."
 
-mkdir -p /wdsys_root
+mkdir -p /WDSYS_ROOT
+
+CMDLINE="$(cat /proc/cmdline)"
+BOOT_MODE="auto"
+
+case " $CMDLINE " in
+	*" wdsys.mode=installer "*) BOOT_MODE="installer" ;;
+	*" wdsys.mode=installed "*) BOOT_MODE="installed" ;;
+	*" wdsys.mode=auto "*) BOOT_MODE="auto" ;;
+esac
+
+echo "[WDSYS /init] Boot-mode: $BOOT_MODE"
 
 ROOT_DEVICE=""
+ROOT_FS=""
+MATCH_COUNT=0
 
 for attempt in $(seq 1 30); do
-	ROOT_DEVICE="$(findfs LABEL=WDSYS_ROOT 2>/dev/null)"
+	ROOT_DEVICE=""
+	ROOT_FS=""
+	MATCH_COUNT=0
+	
+	for dev in /dev/*; do
+		[ -b "$dev" ] || continue
+	
+		INFO="$(busybox blkid "$dev" 2>/dev/null)"
+		LABEL="$(echo "$INFO" | busybox sed -n 's/.*LABEL="\([^"]*\)".*/\1/p')"
+		[ "$LABEL" = "WDSYS_ROOT" ] || continue
 
-	if [ -n "$ROOT_DEVICE" ] && [ -b "$ROOT_DEVICE" ]; then
+		TYPE="$(echo "$INFO" | busybox sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
+		TYPE="$(echo "$TYPE" | busybox tr '[:upper:]' '[:lower:]')"
+
+		case "$BOOT_MODE:$TYPE" in
+			installer:exfat|installed:ext4|auto:exfat|auto:ext4)
+				MATCH_COUNT=$((MATCH_COUNT + 1))
+				ROOT_DEVICE="$dev"
+				ROOT_FS="$TYPE"
+				;;
+		esac
+	done
+
+	if [ "$MATCH_COUNT" -eq 1 ]; then
 		break
 	fi
-
+	
 	ROOT_DEVICE=""
+	ROOT_FS=""
 	sleep 1
 done
 
-if [ -z "$ROOT_DEVICE" ]; then
-	echo "[WDSYS /init] error: fatal: WDSYS_ROOT not found"
-	exec /bin/sh
+if [ "$MATCH_COUNT" -eq 0 ]; then
+    echo "[WDSYS /init] error: fatal: WDSYS_ROOT not found"
+    exec /bin/sh
+fi
+
+if [ "$MATCH_COUNT" -gt 1 ]; then
+    echo "[WDSYS /init] error: multiple WDSYS_ROOT partitions found"
+    echo "[WDSYS /init] Specify wdsys.mode=installer or installed"
+    exec /bin/sh
 fi
 
 echo "[WDSYS /init] Found root: $ROOT_DEVICE"
+echo "[WDSYS /init] Filesystem: $ROOT_FS"
 
-if ! mount -t ext4 "$ROOT_DEVICE" /wdsys_root; then
-	echo "[WDSYS /init] error: fatal: root-mnt fail"
-	exec /bin/sh
+if ! mount -t "$ROOT_FS" "$ROOT_DEVICE" /WDSYS_ROOT; then
+    echo "[WDSYS /init] error: fatal: root-mnt fail"
+    exec /bin/sh
 fi
 
-if [ ! -x /wdsys_root/WDSYS/system_wd/krnl/wdinithost ]; then
+if [ ! -x /WDSYS_ROOT/WDSYS/system_wd/krnl/wdinithost ]; then
 	echo "[WDSYS /init] error: fatal: wdinithost missing"
 	exec /bin/sh
 fi
 
 echo "[WDSYS /init] Rootfs verified"
 
+# installermode handoff
+
+if [ "$ROOT_FS" = "exfat" ]; then
+	echo "[WDSYS /init] Installer media selected"
+
+	mkdir -p /WDSYS
+	mount --bind /WDSYS_ROOT/WDSYS /WDSYS || {
+		echo "[WDSYS /init] error: WDSYS bindmnt fail"
+		exec /bin/sh
+	}
+
+	busybox ln -sf /WDSYS_ROOT/rootfs.tar /rootfs.tar
+
+	if [ ! -x /WDSYS/system_wd/krnl/wdinithost ]; then
+                echo "[WDSYS /init] error: wdinithost missing"
+		exec /bin/sh
+	fi
+
+	echo "[WDSYS /init] Launching WDINITHOST as root"
+	
+	exec /WDSYS/system_wd/krnl/wdinithost
+fi
+
 # prepare newroot
 
 echo "[WDSYS /init] Preparing rootfs"
 
-mkdir -p /wdsys_root/proc
-mkdir -p /wdsys_root/sys
-mkdir -p /wdsys_root/dev
-mkdir -p /wdsys_root/run
-mkdir -p /wdsys_root/tmp
+mkdir -p /WDSYS_ROOT/proc
+mkdir -p /WDSYS_ROOT/sys
+mkdir -p /WDSYS_ROOT/dev
+mkdir -p /WDSYS_ROOT/run
+mkdir -p /WDSYS_ROOT/tmp
 
 echo "[WDSYS /init] moving virtualfs.."
 
-mount --move /proc /wdsys_root/proc
-mount --move /sys /wdsys_root/sys
-mount --move /dev /wdsys_root/dev
-mount --move /tmp /wdsys_root/tmp
-mount --move /run /wdsys_root/run
+mount --move /proc /WDSYS_ROOT/proc
+mount --move /sys /WDSYS_ROOT/sys
+mount --move /dev /WDSYS_ROOT/dev
+mount --move /tmp /WDSYS_ROOT/tmp
+mount --move /run /WDSYS_ROOT/run
+
+if [ ! -d /WDSYS_ROOT/WDSYS/system_wd/krnl ]; then
+    echo "[WDSYS /init] error: instld-WDSYS-rt missing"
+    exec sh
+fi
+
+echo "[WDSYS /init] Switching to installed WDSYS root..."
+exec busybox switch_root /WDSYS_ROOT /WDSYS/system_wd/krnl/wdinithost

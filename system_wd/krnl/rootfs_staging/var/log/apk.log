@@ -1,0 +1,5 @@
+
+Running `/home/sbm4/WDSYS/system_wd/krnl/initramfs/sbin/apk --root /home/sbm4/WDSYS/system_wd/krnl/initramfs add util-linux` at 2026-12-14 23:51:03
+apk-tools 3.0.11-r0, compiled for aarch64.
+ERROR: Unable to read database: No such file or directory
+ERROR: Failed to open apk database: No such file or directory

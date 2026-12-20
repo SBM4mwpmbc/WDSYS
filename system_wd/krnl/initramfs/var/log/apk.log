@@ -3,3 +3,26 @@ Running `/home/sbm4/WDSYS/system_wd/krnl/initramfs/sbin/apk --root /home/sbm4/WD
 apk-tools 3.0.11-r0, compiled for aarch64.
 ERROR: Unable to read database: No such file or directory
 ERROR: Failed to open apk database: No such file or directory
+
+Running `/home/sbm4/WDSYS/system_wd/krnl/initramfs/sbin/apk --root /home/sbm4/WDSYS/system_wd/krnl/initramfs add dosfstools exfatprogs` at 2026-12-15 22:00:34
+apk-tools 3.0.11-r0, compiled for aarch64.
+ERROR: Unable to read database: No such file or directory
+ERROR: Failed to open apk database: No such file or directory
+
+Running `/home/sbm4/WDSYS/system_wd/krnl/initramfs/sbin/apk --root /home/sbm4/WDSYS/system_wd/krnl/initramfs --initdb --no-network add dosfstools exfatprogs` at 2026-12-15 22:01:05
+apk-tools 3.0.11-r0, compiled for aarch64.
+ERROR: unable to select packages:
+  dosfstools-4.2-r2:
+    masked in: --no-network
+    satisfies: world[dosfstools]
+  musl-fts-1.2.7-r7:
+    masked in: --no-network
+    satisfies: exfatprogs-1.4.5-r0[so:libfts.so.0]
+  exfatprogs-1.4.5-r0:
+    masked in: --no-network
+    satisfies: world[exfatprogs]
+
+Running `/home/sbm4/WDSYS/system_wd/krnl/initramfs/sbin/apk --root /home/sbm4/WDSYS/system_wd/krnl/initramfs --keys-dir /home/sbm4/WDSYS/system_wd/krnl/initramfs/etc/apk/keys --repositories-file /home/sbm4/WDSYS/system_wd/krnl/initramfs/etc/apk/repositories --arch aarch64 add dosfstools exfatprogs` at 2026-12-15 22:02:43
+apk-tools 3.0.11-r0, compiled for aarch64.
+ERROR: Unable to read database: No such file or directory
+ERROR: Failed to open apk database: No such file or directory

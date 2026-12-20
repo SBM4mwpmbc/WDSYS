@@ -5,7 +5,7 @@
 # arm64 krnl
 
 arm_64bit=1
-kernel=kernel2712.img
+kernel=kernel_2712.img
 
 # firmware dir/
 os_prefix=WDSYS/krnl/PI_FIRMWARE/

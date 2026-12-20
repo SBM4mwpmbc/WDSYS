@@ -1,0 +1,208 @@
+#!/bin/sh
+
+# WDSYS /init for ARM64
+
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export HOME=/root
+export USER=root
+
+echo
+echo "[WDSYS /init] Worker Drone System"
+echo "[WDSYS /init] Linux kernel initialized"
+echo "[WDSYS /init] Starting WDSYS userspace..."
+echo
+
+# enviroment init
+
+echo "[WDSYS /init] Initializing enviro."
+
+mkdir -p /run /tmp /var/lib/dbus /run/dbus
+
+# virtual fs mnts
+
+echo "[WDSYS /init] Mounting virtual fs.."
+
+mount -t proc proc /proc || echo "[WDSYS /init] error: proc-mnt fail"
+mount -t sysfs sysfs /sys || echo "[WDSYS /init] error: sysfs-mnt fail"
+mount -t devtmpfs devtmpfs /dev || echo "[WDSYS] error: devtmpfs-mnt fail"
+
+mkdir -p /dev/pts /dev/shm
+mount -t tmpfs tmpfs /dev/shm
+
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mkdir -p /run/dbus
+mount -t tmpfs tmpfs /tmp
+
+chmod 1777 /dev/shm /tmp
+
+# krnl modules and networking
+
+echo "[WDSYS /init] network init.."
+
+ip link set lo up
+
+echo "[WDSYS /init] loading M.2 drivers"
+
+depmod -a 2>/dev/null
+
+for mod in option usb_wwan qmi_wwan cdc_mbim cdc_ncm mhi mhi_pci_generic mhi_wwan_ctrl mhi_wwan_mbim
+do
+	modprobe "$mod" 2>/dev/null
+done
+
+# device mgmt
+echo "[WDSYS /init] Starting eudev"
+
+/sbin/udevd --daemon
+
+/sbin/udevadm trigger --action=add
+/sbin/udevadm settle --timeout=10
+
+# sys srvc
+
+echo "[WDSYS /init] Starting D-Bus"
+
+/usr/bin/dbus-uuidgen --ensure=/etc/machine-id
+/usr/bin/dbus-uuidgen --ensure=/var/lib/dbus/machine-id
+
+/usr/bin/dbus-daemon --system --fork
+
+echo "[WDSYS /init] Starting ModemManager.."
+
+/usr/sbin/ModemManager &
+
+sleep 2
+
+echo "[WDSYS /init] Starting NetworkManager.."
+
+/usr/sbin/NetworkManager &
+
+# WDSYS handoff
+
+echo "[WDSYS /init] Waiting for WDSYS_ROOT to respond.."
+
+mkdir -p /WDSYS_ROOT
+
+CMDLINE="$(cat /proc/cmdline)"
+BOOT_MODE="auto"
+
+case " $CMDLINE " in
+	*" wdsys.mode=installer "*) BOOT_MODE="installer" ;;
+	*" wdsys.mode=installed "*) BOOT_MODE="installed" ;;
+	*" wdsys.mode=auto "*) BOOT_MODE="auto" ;;
+esac
+
+echo "[WDSYS /init] Boot-mode: $BOOT_MODE"
+
+ROOT_DEVICE=""
+ROOT_FS=""
+MATCH_COUNT=0
+
+for attempt in $(seq 1 30); do
+	ROOT_DEVICE=""
+	ROOT_FS=""
+	MATCH_COUNT=0
+	
+	for dev in /dev/*; do
+		[ -b "$dev" ] || continue
+	
+		INFO="$(busybox blkid "$dev" 2>/dev/null)"
+		LABEL="$(echo "$INFO" | busybox sed -n 's/.*LABEL="\([^"]*\)".*/\1/p')"
+		[ "$LABEL" = "WDSYS_ROOT" ] || continue
+
+		TYPE="$(echo "$INFO" | busybox sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
+		TYPE="$(echo "$TYPE" | busybox tr '[:upper:]' '[:lower:]')"
+
+		case "$BOOT_MODE:$TYPE" in
+			installer:exfat|installed:ext4|auto:exfat|auto:ext4)
+				MATCH_COUNT=$((MATCH_COUNT + 1))
+				ROOT_DEVICE="$dev"
+				ROOT_FS="$TYPE"
+				;;
+		esac
+	done
+
+	if [ "$MATCH_COUNT" -eq 1 ]; then
+		break
+	fi
+	
+	ROOT_DEVICE=""
+	ROOT_FS=""
+	sleep 1
+done
+
+if [ "$MATCH_COUNT" -eq 0 ]; then
+    echo "[WDSYS /init] error: fatal: WDSYS_ROOT not found"
+    exec /bin/sh
+fi
+
+if [ "$MATCH_COUNT" -gt 1 ]; then
+    echo "[WDSYS /init] error: multiple WDSYS_ROOT partitions found"
+    echo "[WDSYS /init] Specify wdsys.mode=installer or installed"
+    exec /bin/sh
+fi
+
+echo "[WDSYS /init] Found root: $ROOT_DEVICE"
+echo "[WDSYS /init] Filesystem: $ROOT_FS"
+
+if ! mount -t "$ROOT_FS" "$ROOT_DEVICE" /WDSYS_ROOT; then
+    echo "[WDSYS /init] error: fatal: root-mnt fail"
+    exec /bin/sh
+fi
+
+if [ ! -x /WDSYS_ROOT/WDSYS/system_wd/krnl/wdinithost ]; then
+	echo "[WDSYS /init] error: fatal: wdinithost missing"
+	exec /bin/sh
+fi
+
+echo "[WDSYS /init] Rootfs verified"
+
+# installermode handoff
+
+if [ "$ROOT_FS" = "exfat" ]; then
+	echo "[WDSYS /init] Installer media selected"
+
+	mkdir -p /WDSYS
+	mount --bind /WDSYS_ROOT/WDSYS /WDSYS || {
+		echo "[WDSYS /init] error: WDSYS bindmnt fail"
+		exec /bin/sh
+	}
+
+	busybox ln -sf /WDSYS_ROOT/rootfs.tar /rootfs.tar
+
+	if [ ! -x /WDSYS/system_wd/krnl/wdinithost ]; then
+                echo "[WDSYS /init] error: wdinithost missing"
+		exec /bin/sh
+	fi
+
+	echo "[WDSYS /init] Launching WDINITHOST as root"
+	
+	exec /WDSYS/system_wd/krnl/wdinithost
+fi
+
+# prepare newroot
+
+echo "[WDSYS /init] Preparing rootfs"
+
+mkdir -p /WDSYS_ROOT/proc
+mkdir -p /WDSYS_ROOT/sys
+mkdir -p /WDSYS_ROOT/dev
+mkdir -p /WDSYS_ROOT/run
+mkdir -p /WDSYS_ROOT/tmp
+
+echo "[WDSYS /init] moving virtualfs.."
+
+mount --move /proc /WDSYS_ROOT/proc
+mount --move /sys /WDSYS_ROOT/sys
+mount --move /dev /WDSYS_ROOT/dev
+mount --move /tmp /WDSYS_ROOT/tmp
+mount --move /run /WDSYS_ROOT/run
+
+if [ ! -d /WDSYS_ROOT/WDSYS/system_wd/krnl ]; then
+    echo "[WDSYS /init] error: instld-WDSYS-rt missing"
+    exec sh
+fi
+
+echo "[WDSYS /init] Switching to installed WDSYS root..."
+exec busybox switch_root /WDSYS_ROOT /WDSYS/system_wd/krnl/wdinithost

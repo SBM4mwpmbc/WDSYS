@@ -59,7 +59,7 @@ bool LaunchService(const Service& service)
 
 bool IsSetupComplete()
 {
-  std::ifstream file("/WDSYS/system_wd/krnl/setup.dat");
+  std::ifstream file("/WDSYS/system_wd/krnl/SETUP.dat");
 
   if (!file.is_open())
   {
