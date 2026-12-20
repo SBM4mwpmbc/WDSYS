@@ -9,5 +9,6 @@ At Fard Inc, we expect everyone to maintain a safe fardical environment, and we 
 
 Violators may be terminated from our services.
 
-You may fard
+You may fard.
 
+Be respectful with rightful property.
