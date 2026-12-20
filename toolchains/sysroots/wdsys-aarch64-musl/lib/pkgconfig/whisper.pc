@@ -1,0 +1,10 @@
+prefix=/home/sbm4/toolchains/sysroots/wdsys-aarch64-musl
+exec_prefix=${prefix}
+libdir=/home/sbm4/toolchains/sysroots/wdsys-aarch64-musl/lib
+includedir=/home/sbm4/toolchains/sysroots/wdsys-aarch64-musl/include
+
+Name: whisper
+Description: Port of OpenAI's Whisper model in C/C++
+Version: 1.9.6-dev
+Libs: -L${libdir} -lggml  -lggml-base -lwhisper
+Cflags: -I${includedir}

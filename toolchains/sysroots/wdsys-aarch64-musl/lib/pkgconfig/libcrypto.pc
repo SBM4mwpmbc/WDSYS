@@ -1,0 +1,13 @@
+# This file provides configuration information for OpenSSL
+prefix=/home/sbm4/toolchains/sysroots/wdsys-aarch64-musl
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+modulesdir=${libdir}/ossl-modules
+
+Name: OpenSSL-libcrypto
+Description: OpenSSL cryptography library
+Version: 4.2.0-dev
+Libs: -L${libdir} -lcrypto
+Libs.private: -ldl -pthread
+Cflags: -I${includedir}
