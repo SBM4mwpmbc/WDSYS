@@ -23,3 +23,5 @@ WDSYS contains:
 And more.
 
 Have fun.
+
+WDSYS update PR-BA-JC122626 (refer to SECURITY.md for version meanings)
