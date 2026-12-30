@@ -36,7 +36,7 @@ Security reports may concern:
 
 - wdinithost.exe and service-launching logic.
 
-- Wine-launched WDSYS services.
+- WDSYS services
 
 - Authentication, authorization, and session management.
 
