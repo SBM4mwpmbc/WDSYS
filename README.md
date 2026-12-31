@@ -22,6 +22,8 @@ WDSYS contains:
 
 And more.
 
+Read changelogs in CHANGELOG.md.
+
 Have fun.
 
 WDSYS update PR-BA-JC123126 (refer to SECURITY.md for version meanings)
