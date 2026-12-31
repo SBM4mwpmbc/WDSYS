@@ -11,7 +11,7 @@ Also, before compiling, read the README.md in system_wd/krnl/initramfs. It might
 > [!IMPORTANT]
 > Do NOT install this on a normal computer. Install this on a QEMU system mode emulation running ARM64 for testing or install it on the Worker Drone on Amazon (which has not yet been released.)
 
-This uses multiple open source libaries from vcpkg.
+This uses multiple open source libraries, that have (according to the license) are permitted for use.
 
 WDSYS contains:
 
@@ -24,4 +24,4 @@ And more.
 
 Have fun.
 
-WDSYS update PR-BA-JC123026 (refer to SECURITY.md for version meanings)
+WDSYS update PR-BA-JC123126 (refer to SECURITY.md for version meanings)
